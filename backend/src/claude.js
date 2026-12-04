@@ -506,3 +506,83 @@ Write summary and notes in ${writeIn(languages)}.`,
   });
   return JSON.parse(msg.content.find((b) => b.type === 'text').text);
 }
+
+/** Translate a Slack-formatted update into another language, keeping *bold*, bullets and <url|links> intact. */
+export async function translateUpdate(text, languageCode) {
+  const msg = await anthropic().messages.create({
+    model: model(),
+    max_tokens: 3000,
+    ...(supportsEffort() ? { output_config: { effort: 'low' } } : {}),
+    system: `Translate the team update into ${writeIn({ notes: languageCode })}. Keep Slack formatting exactly: *bold*, "• " bullets, line breaks, <url|text> links (translate only the text part), names and numbers. Reply with the translation only.`,
+    messages: [{ role: 'user', content: text.slice(0, 8000) }],
+  });
+  return msg.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
+}
+
+/** Weekly digest across meetings: what happened, decisions, open tasks. Slack mrkdwn, short. */
+export async function weeklyDigest(sessions, languages) {
+  const brief = sessions.map((s) => ({
+    title: s.notes?.title || s.title, date: s.createdAt.slice(0, 10), tldr: s.notes?.tldr,
+    decisions: (s.notes?.decisions || []).map((d) => d.text),
+    open: (s.notes?.actionItems || []).filter((a) => !a.done).map((a) => `${a.owner}: ${a.task}${a.due ? ` (due ${a.due})` : ''}`),
+    compliance: s.compliance?.status === 'ready' ? `${s.compliance.score}% ${s.compliance.verdict}` : undefined,
+  }));
+  const msg = await anthropic().messages.create({
+    model: model(),
+    max_tokens: 3000,
+    ...(supportsEffort() ? { output_config: { effort: 'low' } } : {}),
+    system: `Write a weekly digest of a team's meetings for a Slack channel, in ${writeIn(languages)}. Sections: "*This week*" (one line per meeting, most important first), "*Key decisions*", "*Still open*" (tasks with owners), and "*Watch out*" only if there are risks or failed compliance checks. Slack mrkdwn, "• " bullets, under 220 words. Use only the facts given. Reply with the digest only.`,
+    messages: [{ role: 'user', content: JSON.stringify(brief).slice(0, 60_000) }],
+  });
+  return msg.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
+}
+
+// ---------------------------------------------------------------- personal data (PII): context judgement
+// Layer 2 of the PII check. The transcript Claude sees is ALREADY masked ([Aadhaar number XXXX XXXX 1234], …),
+// so no raw number ever reaches the model. Claude judges the context the patterns can't: whose data it was,
+// who asked for it, whether the meeting needed it, and personal details with no fixed format (health, address…).
+const PRIVACY_FORMAT = {
+  type: 'json_schema',
+  schema: strict({
+    type: 'object',
+    properties: {
+      summary: { type: 'string', description: 'One or two sentences: was personal data handled safely in this meeting, and the biggest concern if any.' },
+      findings: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            ref: { type: 'string', description: 'For a detected item: its number from the list (e.g. "3"). For something new you found: "new".' },
+            type: { type: 'string', enum: ['aadhaar', 'pan', 'card', 'cvv', 'otp', 'pin', 'password', 'bank_account', 'ifsc', 'passport', 'phone', 'email', 'upi', 'dob', 'address', 'health', 'financial', 'family', 'other'] },
+            lineId: str,
+            owner: { type: 'string', enum: ['customer', 'employee', 'third_party', 'unknown'], description: 'Whose personal data it is.' },
+            initiatedBy: { type: 'string', enum: ['asked_by_employee', 'volunteered', 'unclear'] },
+            verdict: { type: 'string', enum: ['violation', 'risky', 'ok'], description: 'violation: asking for / saying an OTP, PIN, CVV or password, or a full ID read out with no business need. risky: sensitive data shared that the meeting did not clearly need. ok: needed and handled normally (e.g. a work email to send a quote).' },
+            note: { type: 'string', description: 'Short reason, e.g. "Agent asked the customer to read out the OTP – never allowed".' },
+          },
+          required: ['ref', 'type', 'lineId', 'owner', 'initiatedBy', 'verdict', 'note'],
+        },
+      },
+    },
+    required: ['summary', 'findings'],
+  }),
+};
+
+export async function judgePrivacy({ segments, speakers, hits, languages }) {
+  const name = (id) => (speakers || []).find((x) => x.id === id)?.name || id;
+  const lines = segments.map((g, i) => `[${g.id || `l${i}`} ${name(g.speaker)}] ${g.text}`).join('\n');
+  const list = hits.map((h, i) => `${i + 1}. ${h.type}${h.requested ? ' (asked for, not given)' : ` ${h.masked}`} in line ${h.lineId}`).join('\n') || '(none)';
+  const msg = await anthropic().messages.create({
+    model: model(),
+    max_tokens: 6000,
+    output_config: { format: PRIVACY_FORMAT, ...(supportsEffort() ? { effort: 'low' } : {}) },
+    system: `You review a meeting transcript for how personal data was handled (India: DPDP Act, RBI/IRDAI rules – no one may ask a customer for an OTP, PIN, CVV or password).
+Numbers in the transcript are already masked, e.g. [Aadhaar number XXXX XXXX 1234]. Never try to reconstruct them.
+1) For every detected item in the list, return one finding with its number as ref: whose data it is, who started it, and a verdict.
+2) Add findings with ref "new" for personal data the detector cannot see: health conditions, home address, family details, salary/loans/debts, an OTP or password asked for in other words. Skip business data (company names, prices, work emails used for the deal).
+Be precise: a customer giving their phone number to get a callback is "ok"; an agent asking for an OTP is a "violation" even if it wasn't given.
+The transcript can be Hindi, English or Hinglish. Write summary and notes in ${writeIn(languages)}.`,
+    messages: [{ role: 'user', content: `Detected items:\n${list}\n\n<transcript>\n${lines.slice(0, 150_000)}\n</transcript>` }],
+  });
+  return JSON.parse(msg.content.find((b) => b.type === 'text').text);
+}

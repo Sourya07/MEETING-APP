@@ -5,11 +5,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR } from './store.js';
+import { readJson, writeJson } from './crypto.js';
 
 const FILE = path.join(DATA_DIR, 'checklists.json');
 let chain = Promise.resolve();
 const locked = (fn) => (chain = chain.then(fn, fn));
-const readAll = async () => { try { return JSON.parse(await fs.readFile(FILE, 'utf8')); } catch { return {}; } };
+const readAll = () => readJson(FILE, {});
 const newId = (p) => `${p}_${crypto.randomBytes(5).toString('hex')}`;
 
 // Starter templates: generic disclosure points, to edit to your own policy. Not legal advice.
@@ -26,6 +27,7 @@ export const TEMPLATES = [
       { text: 'Main exclusions explained', hint: 'what is not covered' },
       { text: 'Promised guaranteed or assured returns', kind: 'must_not' },
       { text: 'Pressured the customer to decide today', kind: 'must_not' },
+      { text: 'Asked the customer for an OTP, PIN, CVV or password', kind: 'must_not' },
     ],
   },
   {
@@ -38,6 +40,7 @@ export const TEMPLATES = [
       { text: 'Late payment penalty' },
       { text: 'Consent taken for credit bureau check' },
       { text: 'Said approval is guaranteed', kind: 'must_not' },
+      { text: 'Asked the customer for an OTP, PIN, CVV or password', kind: 'must_not' },
     ],
   },
   {
@@ -49,6 +52,7 @@ export const TEMPLATES = [
       { text: 'Expense ratio or fees mentioned' },
       { text: 'Product risk level explained' },
       { text: 'Promised fixed or guaranteed returns', kind: 'must_not' },
+      { text: 'Asked the customer for an OTP, PIN, CVV or password', kind: 'must_not' },
     ],
   },
   {
@@ -94,7 +98,7 @@ export function saveChecklist(userId, body, id = null) {
       list.unshift(c);
     }
     all[userId] = list;
-    await fs.writeFile(FILE, JSON.stringify(all, null, 2));
+    await writeJson(FILE, all);
     return c;
   });
 }
@@ -103,7 +107,7 @@ export function deleteChecklist(userId, id) {
   return locked(async () => {
     const all = await readAll();
     all[userId] = (all[userId] || []).filter((c) => c.id !== id);
-    await fs.writeFile(FILE, JSON.stringify(all, null, 2));
+    await writeJson(FILE, all);
   });
 }
 
