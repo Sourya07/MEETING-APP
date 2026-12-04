@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DATA_DIR } from './store.js';
+import { readJson, writeJson } from './crypto.js';
 
 const USERS = path.join(DATA_DIR, 'users.json');
 const TOKENS = path.join(DATA_DIR, 'tokens.json');
@@ -14,8 +15,8 @@ const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 let chain = Promise.resolve();
 const locked = (fn) => (chain = chain.then(fn, fn));
-const read = async (f, dflt) => { try { return JSON.parse(await fs.readFile(f, 'utf8')); } catch { return dflt; } };
-const write = (f, v) => fs.writeFile(f, JSON.stringify(v, null, 2));
+const read = (f, dflt) => readJson(f, dflt);
+const write = (f, v) => writeJson(f, v);
 
 const hash = (password, salt) => crypto.scryptSync(password, salt, 64).toString('hex');
 const publicUser = (u) => ({ id: u.id, email: u.email, name: u.name, createdAt: u.createdAt });
