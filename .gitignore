@@ -1,0 +1,26 @@
+# dependencies
+node_modules/
+
+# secrets – copy backend/.env.example to backend/.env
+.env
+.env.*
+!.env.example
+
+# build outputs and generated native projects
+*.apk
+*.aab
+app/android/
+app/ios/
+app/.expo/
+app/dist/
+
+# large local models and recorded meeting data
+backend/models/
+backend/data/
+
+# misc
+.DS_Store
+*.orig
+*.log
+.claude/
+*.pdf
