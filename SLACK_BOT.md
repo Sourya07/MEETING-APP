@@ -70,7 +70,32 @@ You can also `@Vinxa …` in a channel (invite it first with `/invite @Vinxa`), 
 
 ---
 
-## 3. MCP (for Claude and other AI agents)
+## 3. Announcements with tracking
+
+Open a meeting, then **Share → Announce to team**:
+
+1. The AI writes only the important points. You can start from a template (**All-hands summary, Policy update, Client call brief, Daily standup**), edit it by hand, or chat with the AI to change it.
+2. Under **Post to**, tick Slack channels (posted by the Vinxa bot) and/or connected apps (Slack, Discord, Teams, email, webhook). Tap the language pill on any channel to post a translated copy there.
+3. Set the options:
+   - **Ask people to confirm:** adds a ✅ *Got it* button.
+   - **Nudge after:** sends a DM to everyone who hasn't confirmed after that long.
+   - **Send:** now, or at a later time.
+   - **Approval:** an approver gets Approve / Reject buttons in Slack before anything is posted.
+4. Tap **Post**. The **Announcements** screen then shows, live:
+   - **Confirmed:** "14 / 20", who has and who hasn't, and a **Nudge** button
+   - **Opens:** how many times the full notes were opened from the link
+   - **Tasks done:** owners tap *Mark done* in Slack, and the task is ticked in Vinxa
+   - **Questions:** replies in the Slack thread are answered from the meeting
+
+Confirmations, task buttons, thread answers and nudges need the Vinxa bot (section 2). The bot asks for these scopes: `channels:read`, `groups:read`, `channels:history`, `groups:history`, `users:read`, `chat:write.public`, plus Interactivity. If you created the app before this feature, re-copy the manifest and reinstall the app.
+
+**Weekly digest:** go to **Connected apps → Weekly digest**, pick a day and time, and optionally a Slack channel.
+**Email:** add `SMTP_URL` and `EMAIL_FROM` to `backend/.env`. For Gmail, create an app password and use `smtps://you%40gmail.com:APP_PASSWORD@smtp.gmail.com:465`.
+**Teams:** in a channel, open **Workflows** → *Post to a channel when a webhook request is received*, then paste the URL in Connected apps → Teams.
+
+---
+
+## 4. MCP (for Claude and other AI agents)
 
 The server also exposes the same abilities as MCP tools at `POST /mcp`:
 `list_meetings`, `get_meeting`, `list_pending_tasks`, `send_to_team`, `remind_pending_tasks`.

@@ -12,6 +12,7 @@ import * as store from './store.js';
 import { DATA_DIR } from './store.js';
 import { transcriptToText } from './segments.js';
 import { model as claudeModel } from './claude.js';
+import { readJson, writeJson } from './crypto.js';
 
 export const slackBotEnabled = () => Boolean(process.env.SLACK_BOT_TOKEN && process.env.SLACK_SIGNING_SECRET);
 
@@ -19,7 +20,7 @@ export const slackBotEnabled = () => Boolean(process.env.SLACK_BOT_TOKEN && proc
 const LINKS = path.join(DATA_DIR, 'slack-links.json');
 let chain = Promise.resolve();
 const locked = (fn) => (chain = chain.then(fn, fn));
-const readLinks = async () => { try { return JSON.parse(await fs.readFile(LINKS, 'utf8')); } catch { return { codes: {}, users: {} }; } };
+const readLinks = () => readJson(LINKS, { codes: {}, users: {} });
 const slackKey = (team, user) => `${team}:${user}`;
 
 /** A short one-time code the person types in Slack ("/vinxa connect K7Q2MX"). Valid 15 minutes. */
@@ -30,7 +31,7 @@ export function newLinkCode(userId) {
     for (const [c, v] of Object.entries(l.codes)) if (v.exp < now || v.userId === userId) delete l.codes[c];
     const code = Array.from(crypto.randomBytes(6), (b) => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b % 32]).join('');
     l.codes[code] = { userId, exp: now + 15 * 60_000 };
-    await fs.writeFile(LINKS, JSON.stringify(l, null, 2));
+    await writeJson(LINKS, l);
     return { code, expiresAt: new Date(now + 15 * 60_000).toISOString() };
   });
 }
@@ -41,7 +42,7 @@ function redeem(code, team, user) {
     if (!c || c.exp < Date.now()) return null;
     delete l.codes[String(code).toUpperCase()];
     l.users[slackKey(team, user)] = { userId: c.userId, at: new Date().toISOString() };
-    await fs.writeFile(LINKS, JSON.stringify(l, null, 2));
+    await writeJson(LINKS, l);
     return c.userId;
   });
 }
@@ -53,22 +54,25 @@ export function unlinkSlack(userId) {
   return locked(async () => {
     const l = await readLinks();
     for (const [k, v] of Object.entries(l.users)) if (v.userId === userId) delete l.users[k];
-    await fs.writeFile(LINKS, JSON.stringify(l, null, 2));
+    await writeJson(LINKS, l);
   });
 }
 
 // ------------------------------------------------------------------ Slack Web API
-async function slack(method, body) {
+export async function slack(method, body = {}) {
+  // read methods take form fields; write methods take JSON
+  const form = /^(conversations\.(members|list|info)|users\.info|auth\.test|chat\.getPermalink)$/.test(method);
   const r = await fetch(`https://slack.com/api/${method}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json; charset=utf-8', Authorization: `Bearer ${process.env.SLACK_BOT_TOKEN}` },
-    body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
+    headers: { 'Content-Type': form ? 'application/x-www-form-urlencoded' : 'application/json; charset=utf-8', Authorization: `Bearer ${process.env.SLACK_BOT_TOKEN}` },
+    body: form ? new URLSearchParams(Object.entries(body).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [k, String(v)])) : JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),
   });
   const j = await r.json().catch(() => ({ ok: false, error: `http_${r.status}` }));
   if (!j.ok) throw new Error(`Slack ${method}: ${j.error}`);
   return j;
 }
-const post = (channel, text, thread_ts) => slack('chat.postMessage', { channel, text, thread_ts, unfurl_links: false, mrkdwn: true });
+export const post = (channel, text, thread_ts) => slack('chat.postMessage', { channel, text, thread_ts, unfurl_links: false, mrkdwn: true });
 
 /** Slack request signature check (HMAC-SHA256 over "v0:timestamp:body"), rejects replays older than 5 minutes. */
 export function verifySlack(req) {
@@ -203,7 +207,7 @@ async function handle({ team, user, channel, thread, text, linkFor, respond }) {
 }
 
 // ------------------------------------------------------------------ Express routes
-export function mountSlackBot(app, { linkFor }) {
+export function mountSlackBot(app, { linkFor, hooks = {} }) {
   // Events API: url_verification, @mentions in channels, direct messages
   app.post('/slack/events', (req, res) => {
     if (!slackBotEnabled()) return res.status(503).send('Slack bot is not configured');
@@ -214,6 +218,16 @@ export function mountSlackBot(app, { linkFor }) {
     if (req.get('x-slack-retry-num')) return; // already handling the first delivery
     const e = b.event || {};
     if (e.bot_id || e.subtype) return;
+    // replies in an announcement thread are questions about that meeting (hooks.threadMessage answers them)
+    if (e.thread_ts && e.channel_type !== 'im' && hooks.threadMessage) {
+      hooks.threadMessage({ team: b.team_id, user: e.user, channel: e.channel, thread: e.thread_ts, text: e.text })
+        .then((handled) => { if (!handled && e.type === 'app_mention') agentReply(); })
+        .catch((err) => console.warn('thread question failed:', err.message));
+      return;
+    }
+    if (e.type === 'message' && e.channel_type !== 'im') return; // plain channel chatter
+    agentReply();
+    function agentReply() {
     const isDm = e.type === 'message' && e.channel_type === 'im';
     if (e.type !== 'app_mention' && !isDm) return;
     const thread = isDm ? e.thread_ts : e.thread_ts || e.ts;
@@ -221,6 +235,17 @@ export function mountSlackBot(app, { linkFor }) {
       team: b.team_id, user: e.user, channel: e.channel, thread, text: e.text, linkFor,
       respond: (text) => post(e.channel, text, thread).catch((err) => console.warn(err.message)),
     });
+    }
+  });
+
+  // Buttons (Got it, Mark done, Approve…): Slack sends a form field "payload" with JSON
+  app.post('/slack/interactions', (req, res) => {
+    if (!slackBotEnabled()) return res.status(503).send('Slack bot is not configured');
+    if (!verifySlack(req)) return res.status(401).send('bad signature');
+    let payload;
+    try { payload = JSON.parse(req.body?.payload || '{}'); } catch { return res.sendStatus(400); }
+    res.sendStatus(200);
+    hooks.interaction?.(payload).catch((err) => console.warn('slack button failed:', err.message));
   });
 
   // Slash command: /vinxa <question>
@@ -259,8 +284,12 @@ export function mountSlackBot(app, { linkFor }) {
         bot_user: { display_name: 'Vinxa', always_online: true },
         slash_commands: [{ command: '/vinxa', url: `${base}/slack/commands`, description: 'Ask Vinxa about your meetings', usage_hint: 'what did we decide in the last meeting?', should_escape: false }],
       },
-      oauth_config: { scopes: { bot: ['app_mentions:read', 'chat:write', 'commands', 'im:history', 'im:read', 'im:write'] } },
-      settings: { event_subscriptions: { request_url: `${base}/slack/events`, bot_events: ['app_mention', 'message.im'] }, org_deploy_enabled: false, socket_mode_enabled: false, token_rotation_enabled: false },
+      oauth_config: { scopes: { bot: ['app_mentions:read', 'chat:write', 'chat:write.public', 'commands', 'im:history', 'im:read', 'im:write', 'channels:read', 'groups:read', 'channels:history', 'groups:history', 'users:read'] } },
+      settings: {
+        event_subscriptions: { request_url: `${base}/slack/events`, bot_events: ['app_mention', 'message.im', 'message.channels', 'message.groups'] },
+        interactivity: { is_enabled: true, request_url: `${base}/slack/interactions` },
+        org_deploy_enabled: false, socket_mode_enabled: false, token_rotation_enabled: false,
+      },
     });
   });
 }
