@@ -15,9 +15,9 @@ Two ways to transcribe, switchable in **Me → Private mode**:
 
 ## Download the Android app
 
-**[⬇ Download Vinxa for Android (APK)](https://github.com/Sourya07/MEETING-APP/releases/latest/download/vinxa-android.apk)** · [all releases](https://github.com/Sourya07/MEETING-APP/releases)
+**[⬇ Download Vinxa for Android (APK)](https://drive.google.com/file/d/1G9n051aRjogeyciZPIRtoydeBHhqB6dL/view?usp=sharing)** (Google Drive)
 
-1. Open the link on an Android phone and download the APK (about 110 MB).
+1. Open the link on an Android phone and tap **Download** (about 110 MB; Drive may warn that it can't scan a file this large, tap **Download anyway**).
 2. Tap it and allow **Install unknown apps** for your browser when Android asks.
 3. Open Vinxa → **Me → Server** and enter the address of a running Vinxa backend, e.g. `http://192.168.1.20:4000` on the same Wi-Fi (see *Run it* below).
 
