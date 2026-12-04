@@ -10,7 +10,7 @@ import { customAlphabet } from 'nanoid';
 import * as store from './store.js';
 import { synthesize, elevenEnabled } from './elevenlabs.js';
 import { transcribe, sttEnabled, sttLabel, provider as sttProvider } from './stt.js';
-import { generateNotes, assignSpeakers, translateSegments, findMeetingNews, generateProjectSummary, askMeeting, draftTeamUpdate, checkCompliance, claudeEnabled, demoNotes, demoSegments, model as claudeModel } from './claude.js';
+import { generateNotes, assignSpeakers, translateSegments, findMeetingNews, generateProjectSummary, askMeeting, draftTeamUpdate, checkCompliance, judgePrivacy, claudeEnabled, demoNotes, demoSegments, model as claudeModel } from './claude.js';
 import { wordsToSegments, normalizeSpeakers, mergeAdjacent } from './segments.js';
 import { concatChunks, cleanForSpeech } from './audio.js';
 import { renderSharePage, renderProjectPage } from './sharePage.js';
@@ -20,7 +20,11 @@ import { cleanLanguages, sttHints, LANGS, withNotesLanguage } from './lang.js';
 import { register, login, logout, userFromRequest, AuthError } from './auth.js';
 import { getConfig, saveConfig, publicConfig, send, quickDraft, reminderMessage, startReminderLoop, IntegrationError, TARGETS } from './integrations.js';
 import { mcpHandler } from './mcp.js';
+import * as vault from './crypto.js';
 import { mountSlackBot, slackBotEnabled, newLinkCode, slackLinksFor, unlinkSlack } from './slackbot.js';
+import * as announce from './announce.js';
+import * as assistant from './assistant.js';
+import { maskSegments, maskDeep, piiMaskingOn, privacySummary, SEVERITY } from './pii.js';
 import { TEMPLATES, listChecklists, getChecklist, saveChecklist, deleteChecklist, buildReport } from './compliance.js';
 
 const nanoid = customAlphabet('abcdefghijkmnpqrstuvwxyz23456789', 10);
@@ -77,9 +81,12 @@ app.get('/api/auth/me', wrap(async (req, res) => {
   res.json({ user, meetings: sessions.filter((x) => owns(req, x)).length, projects: projects.filter((p) => owns(req, p)).length });
 }));
 
-const upload = multer({ dest: path.join(store.DATA_DIR, 'tmp'), limits: { fileSize: 200 * 1024 * 1024 } });
+// uploads land in the private work folder (outside data/), are processed, then stored encrypted
+const upload = multer({ dest: vault.WORK_DIR, limits: { fileSize: 200 * 1024 * 1024 } });
 const baseUrl = (req) => (process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
 const shareUrl = (req, id) => `${baseUrl(req)}/s/${id}`;
+// audio the app itself plays: always the address the app reached us on (PUBLIC_BASE_URL may be stale or external)
+const selfUrl = (req) => `${req.protocol}://${req.get('host')}`;
 
 async function loadOr404(req, res) {
   const s = await store.getSession(req.params.id);
@@ -91,7 +98,7 @@ const publicSession = (req, { notesByLang, ...s }) => ({ ...s, shareUrl: shareUr
 
 // ---------------------------------------------------------------- health
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, demo: DEMO, claude: claudeEnabled(), elevenlabs: elevenEnabled(), stt: sttEnabled() ? sttLabel() : null, model: claudeModel() });
+  res.json({ ok: true, demo: DEMO, claude: claudeEnabled(), elevenlabs: elevenEnabled(), stt: sttEnabled() ? sttLabel() : null, model: claudeModel(), encryption: vault.keyInfo() });
 });
 
 // ---------------------------------------------------------------- sessions
@@ -102,6 +109,7 @@ app.get('/api/sessions', wrap(async (req, res) => {
     status: s.status, tldr: s.notes?.tldr || '', topics: s.notes?.topics || [], speakerCount: s.speakers?.length || 0,
     openActions: (s.notes?.actionItems || []).filter((a) => !a.done).length, shareUrl: shareUrl(req, s.id),
     projectId: s.projectId || null,
+    privacy: privacySummary(s.privacy),
     compliance: s.compliance ? { score: s.compliance.score, verdict: s.compliance.verdict, status: s.compliance.status, name: s.compliance.name } : null,
   })));
 }));
@@ -163,7 +171,7 @@ app.patch('/api/sessions/:id', wrap(async (req, res) => {
 app.delete('/api/sessions/:id', wrap(async (req, res) => {
   const s = await loadOr404(req, res);
   if (!s) return;
-  await fs.rm(store.sessionDir(s.id), { recursive: true, force: true });
+  await store.deleteSession(s.id); // removes its key too: the meeting can never be decrypted again
   res.json({ ok: true });
 }));
 
@@ -179,7 +187,8 @@ app.post('/api/sessions/:id/chunks', upload.single('audio'), wrap(async (req, re
   const offsetSec = Number(req.body.offsetMs || 0) / 1000;
   const durationMs = Number(req.body.durationMs || 0);
   const ext = (path.extname(req.file.originalname || '') || '.m4a').toLowerCase();
-  const chunkPath = path.join(store.chunksDir(s.id), `${String(index).padStart(5, '0')}${ext}`);
+  const chunkName = `${String(index).padStart(5, '0')}${ext}`;
+  const chunkPath = `${req.file.path}${ext}`; // plaintext only in the work folder, while it's being transcribed
   await fs.rename(req.file.path, chunkPath);
 
   let segments = [];
@@ -203,13 +212,16 @@ app.post('/api/sessions/:id/chunks', upload.single('audio'), wrap(async (req, re
       console.warn('chunk STT failed:', e.message);
     }
   }
+  try { await vault.sealSessionFile(store.sessionDir(s.id), s.id, chunkPath, `chunks/${chunkName}`); }
+  finally { await fs.rm(chunkPath, { force: true }); }
   segments = segments.map((x, i) => ({ ...x, id: `live_${index}_${i}`, chunk: index }));
+  if (piiMaskingOn()) segments = maskSegments(segments).segments; // personal numbers never stored, even live
   const voiced = segments.map(({ id, v, start, end }) => ({ id, v, dur: end - start }));
   segments = segments.map(({ v, ...x }) => x);
   let relabel = null;
 
   await store.updateSession(s.id, (s) => {
-    s.chunks = [...(s.chunks || []).filter((c) => c.index !== index), { index, offsetMs: offsetSec * 1000, durationMs, file: path.basename(chunkPath) }];
+    s.chunks = [...(s.chunks || []).filter((c) => c.index !== index), { index, offsetMs: offsetSec * 1000, durationMs, file: chunkName }];
     s.liveTranscript = [...(s.liveTranscript || []).filter((x) => x.chunk !== index), ...segments].sort((a, b) => a.start - b.start);
     // re-cluster every voiceprint heard so far: who is speaker 1/2/3 can be corrected as the meeting goes on
     if (voiceEnabled() && voiced.length) {
@@ -234,7 +246,8 @@ app.post('/api/sessions/:id/audio', upload.single('audio'), wrap(async (req, res
   const ext = (path.extname(req.file.originalname || '') || '.m4a').toLowerCase();
   const dir = store.chunksDir(s.id);
   for (const f of await fs.readdir(dir).catch(() => [])) await fs.rm(path.join(dir, f), { force: true });
-  await fs.rename(req.file.path, path.join(dir, `00000${ext}`));
+  try { await vault.sealSessionFile(store.sessionDir(s.id), s.id, req.file.path, `chunks/00000${ext}`); }
+  finally { await fs.rm(req.file.path, { force: true }); }
   await store.updateSession(s.id, (s) => { s.chunks = [{ index: 0, offsetMs: 0, durationMs: Number(req.body.durationMs || 0), file: `00000${ext}` }]; });
   res.json({ ok: true });
 }));
@@ -286,13 +299,14 @@ app.post('/api/sessions/:id/text-chunks', wrap(async (req, res) => {
       id: /^live_\d+_\d+$/.test(String(l.id)) ? String(l.id) : `live_${index}_${i}`,
       start: Number(l.start) || 0, end: Number(l.end) || 0, text: String(l.text).trim().slice(0, 2000), chunk: index,
     }));
+  const masked = piiMaskingOn() ? maskSegments(lines).segments : lines;
 
   let due = false;
   const done = await store.updateSession(s.id, (x) => {
     x.private = true;
     const prev = new Map((x.liveTranscript || []).map((l) => [l.id, l.speaker]));
     x.chunks = [...(x.chunks || []).filter((c) => c.index !== index), { index, offsetMs: Number(req.body?.offsetMs) || 0, durationMs: Number(req.body?.durationMs) || 0, text: true }];
-    x.liveTranscript = [...(x.liveTranscript || []).filter((l) => l.chunk !== index), ...lines.map((l) => ({ ...l, speaker: prev.get(l.id) || 'L1' }))]
+    x.liveTranscript = [...(x.liveTranscript || []).filter((l) => l.chunk !== index), ...masked.map((l) => ({ ...l, speaker: prev.get(l.id) || 'L1' }))]
       .sort((a, b) => a.start - b.start);
     due = x.chunks.length - (x.labelledChunks || 0) >= LIVE_LABEL_EVERY;
   });
@@ -300,7 +314,7 @@ app.post('/api/sessions/:id/text-chunks', wrap(async (req, res) => {
   if (due && !DEMO) relabelPrivate(s.id);
   // speaker labels known so far (from the last finished background pass)
   const relabel = Object.fromEntries((done.liveTranscript || []).map((l) => [l.id, l.speaker]));
-  res.json({ index, relabel });
+  res.json({ index, relabel, masked: masked.filter((l, i) => l.text !== lines[i].text).map((l) => ({ id: l.id, text: l.text })) });
 }));
 
 // ---------------------------------------------------------------- personal notes
@@ -343,11 +357,21 @@ app.post('/api/sessions/:id/finalize', wrap(async (req, res) => {
     }
     if (raw.length) ({ segments, speakers } = normalizeSpeakers(mergeAdjacent(raw)));
   } else if (!DEMO && sttEnabled()) {
+    const work = await vault.workDir(s.id);
     try {
-      const files = (await fs.readdir(store.chunksDir(s.id))).filter((f) => !f.startsWith('.') && !f.includes('.clean.') && !f.includes('.whisper.') && !f.includes('.stt.')).sort();
-      const paths = files.map((f) => path.join(store.chunksDir(s.id), f));
-      const full = await concatChunks(paths, path.join(store.sessionDir(s.id), 'full.mp3'));
+      // decrypt the chunks into the private work folder just for stitching + transcription
+      const names = [...new Set((await fs.readdir(store.chunksDir(s.id)))
+        .filter((f) => !f.startsWith('.') && !f.includes('.clean.') && !f.includes('.whisper.') && !f.includes('.stt.') && !f.endsWith('.part'))
+        .map((f) => f.replace(/\.enc$/, '')))].sort();
+      const paths = [];
+      for (const n of names) {
+        const p = path.join(work, n);
+        await fs.writeFile(p, await vault.readSessionFile(store.sessionDir(s.id), s.id, `chunks/${n}`), { mode: 0o600 });
+        paths.push(p);
+      }
+      const full = await concatChunks(paths, path.join(work, 'full.mp3'));
       const out = await transcribe(full, { mode: 'final', hints: sttHints(s.languages) });
+      await vault.sealSessionFile(store.sessionDir(s.id), s.id, full, 'full.mp3');
       let raw = wordsToSegments(out.words, 0);
       if (!out.byVoice && sttProvider() === 'whisper' && claudeEnabled() && raw.length) {
         try { raw = await assignSpeakers(raw, s.context); } catch (e) { console.warn('speaker labelling failed, keeping whisper turns:', e.message); }
@@ -356,12 +380,18 @@ app.post('/api/sessions/:id/finalize', wrap(async (req, res) => {
     } catch (e) {
       console.warn('full transcription failed, using live transcript:', e.message);
       usedLiveFallback = true;
+    } finally {
+      await fs.rm(work, { recursive: true, force: true });
     }
   }
   if (DEMO || usedLiveFallback || !segments.length) {
     const live = (s.liveTranscript || []).map((x) => ({ ...x, speaker: x.speaker.replace(/^L/, 'speaker_') }));
     if (live.length) ({ segments, speakers } = normalizeSpeakers(live.map((x) => ({ ...x, speaker: DEMO ? x.speaker.replace('speaker_', 'S') : x.speaker }))));
   }
+
+  // personal data: mask Aadhaar / card / OTP / phone… BEFORE the transcript goes to Claude or is stored
+  let piiHits = [];
+  if (piiMaskingOn()) ({ segments, hits: piiHits } = maskSegments(segments));
 
   let notes, translations;
   try {
@@ -393,13 +423,17 @@ app.post('/api/sessions/:id/finalize', wrap(async (req, res) => {
     x.notes = notes;
     x.title = notes.title || x.title;
     x.finalizedAt = new Date().toISOString();
+    x.piiHits = piiHits;
+    x.piiMasked = piiMaskingOn();
+    x.liveTranscript = piiMaskingOn() ? maskSegments(x.liveTranscript || []).segments : x.liveTranscript;
     delete x.error;
   });
   if (!done) return res.status(404).json({ error: 'Session was deleted while processing' });
   console.log(`  notes ready for ${s.id} in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
   // compliance runs after the notes are back, so it never slows them down
   const compliance = done.checklistId ? await startCompliance(req.user.id, done.id, done.checklistId) : null;
-  res.json(publicSession(req, compliance || done));
+  const privacy = await startPrivacy(done.id);
+  res.json(publicSession(req, compliance || privacy || done));
 }));
 
 // ---------------------------------------------------------------- notes language
@@ -501,30 +535,32 @@ app.post('/api/sessions/:id/ask', wrap(async (req, res) => {
 // Each clip is paid for once: if the mp3 is already on disk it is reused. Taps that arrive while the clip is
 // still being made wait for that same request instead of starting another. The audio goes to a temp file first,
 // so a failed download never leaves a half-written mp3 that looks finished.
+// Clips are stored encrypted (".enc") and decrypted when played.
 const synthInFlight = new Map();
-async function synthOnce(text, file) {
-  try { await fs.access(file); return; } catch {}
-  if (!synthInFlight.has(file)) {
-    const tmp = `${file}.${crypto.randomBytes(4).toString('hex')}.part`;
+async function synthOnce(text, encFile, save) {
+  try { await fs.access(encFile); return; } catch {}
+  if (!synthInFlight.has(encFile)) {
+    const tmp = path.join(vault.WORK_DIR, `tts-${crypto.randomBytes(6).toString('hex')}.mp3`);
     const job = synthesize(text, tmp)
-      .then(() => fs.rename(tmp, file))
-      .catch(async (e) => { await fs.rm(tmp, { force: true }); throw e; })
-      .finally(() => synthInFlight.delete(file));
-    synthInFlight.set(file, job);
+      .then(async () => save(await fs.readFile(tmp)))
+      .finally(async () => { synthInFlight.delete(encFile); await fs.rm(tmp, { force: true }); });
+    synthInFlight.set(encFile, job);
   }
-  await synthInFlight.get(file);
+  await synthInFlight.get(encFile);
 }
 
+const segsOrEmpty = (s) => !(s.transcript?.length || s.liveTranscript?.length);
 app.post('/api/sessions/:id/recap-audio', wrap(async (req, res) => {
   const s = await loadOr404(req, res);
   if (!s) return;
   if (!s.notes) return res.status(409).json({ error: 'Notes are not ready yet' });
   if (!elevenEnabled()) return res.status(503).json({ error: 'ElevenLabs is not configured' });
-  const text = s.notes.spokenRecap || s.notes.tldr;
+  const text = String(s.notes.spokenRecap || s.notes.tldr || '').trim();
+  if (!text) return res.status(409).json({ error: segsOrEmpty(s) ? 'Nobody spoke in this recording, so there is no recap to read out.' : 'This meeting has no recap yet.' });
   const hash = crypto.createHash('sha1').update(text).digest('hex').slice(0, 10);
-  const file = path.join(store.sessionDir(s.id), `recap-${hash}.mp3`);
-  await synthOnce(text, file);
-  res.json({ url: `${baseUrl(req)}/media/${s.id}/recap-${hash}.mp3`, text });
+  const dir = store.sessionDir(s.id);
+  await synthOnce(text, path.join(dir, `recap-${hash}.mp3.enc`), (buf) => vault.writeSessionFile(dir, s.id, `recap-${hash}.mp3`, buf));
+  res.json({ url: `${selfUrl(req)}/media/${s.id}/recap-${hash}.mp3`, path: `/media/${s.id}/recap-${hash}.mp3`, text });
 }));
 
 app.post('/api/tts', wrap(async (req, res) => {
@@ -533,16 +569,23 @@ app.post('/api/tts', wrap(async (req, res) => {
   if (!elevenEnabled()) return res.status(503).json({ error: 'ElevenLabs is not configured' });
   const hash = crypto.createHash('sha1').update(text).digest('hex').slice(0, 16);
   const file = path.join(store.DATA_DIR, 'tts', `${hash}.mp3`);
-  await synthOnce(text, file);
-  res.json({ url: `${baseUrl(req)}/tts/${hash}.mp3` });
+  await synthOnce(text, `${file}.enc`, (buf) => vault.writeBlob(file, buf));
+  res.json({ url: `${selfUrl(req)}/tts/${hash}.mp3`, path: `/tts/${hash}.mp3` });
 }));
 
 app.get('/media/:id/:file', wrap(async (req, res) => {
   const { id, file } = req.params;
   if (!/^[a-z0-9]{6,40}$/.test(id) || !/^(recap-[a-f0-9]{10}|full)\.mp3$/.test(file)) return res.sendStatus(404);
-  res.sendFile(path.join(store.sessionDir(id), file), (err) => err && !res.headersSent && res.sendStatus(404));
+  let buf;
+  try { buf = await vault.readSessionFile(store.sessionDir(id), id, file); } catch { return res.sendStatus(404); }
+  res.type('audio/mpeg').set('Cache-Control', 'private, max-age=86400').send(buf);
 }));
-app.use('/tts', express.static(path.join(store.DATA_DIR, 'tts'), { maxAge: '7d' }));
+app.get('/tts/:file', wrap(async (req, res) => {
+  if (!/^[a-f0-9]{16}\.mp3$/.test(req.params.file)) return res.sendStatus(404);
+  let buf;
+  try { buf = await vault.readBlob(path.join(store.DATA_DIR, 'tts', req.params.file)); } catch { return res.sendStatus(404); }
+  res.type('audio/mpeg').set('Cache-Control', 'private, max-age=604800').send(buf);
+}));
 
 // ---------------------------------------------------------------- send to Vinxa (CRM)
 app.post('/api/sessions/:id/crm', wrap(async (req, res) => {
@@ -621,6 +664,66 @@ app.post('/api/sessions/:id/compliance', wrap(async (req, res) => {
   res.json(publicSession(req, out));
 }));
 
+// ---------------------------------------------------------------- Vinxa assistant (in-app chat over all meetings)
+app.post('/api/assistant', wrap(async (req, res) => {
+  const message = String(req.body?.message || '').trim();
+  if (!message) return res.status(400).json({ error: 'Type a question' });
+  if (!claudeEnabled()) return res.status(503).json({ error: 'Claude is off on the server' });
+  const history = Array.isArray(req.body?.history) ? req.body.history.filter((m) => m && typeof m.content === 'string') : [];
+  const t0 = Date.now();
+  const out = await assistant.chat({ userId: req.user.id, userName: req.user.name, message, history });
+  console.log(`  assistant: ${out.steps.join(', ') || 'no tools'} in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+  res.json(out);
+}));
+
+// ---------------------------------------------------------------- personal data (PII) check
+// Layer 1 (pii.js) already masked the numbers. Layer 2: Claude reads the MASKED transcript and judges context.
+const privacyJobs = new Map();
+async function startPrivacy(sessionId) {
+  if (privacyJobs.has(sessionId)) return store.getSession(sessionId);
+  const marked = await store.updateSession(sessionId, (x) => { x.privacy = { status: 'checking' }; });
+  const job = (async () => {
+    const t0 = Date.now();
+    try {
+      const s = await store.getSession(sessionId);
+      const segs = s.transcript?.length ? s.transcript : s.liveTranscript || [];
+      const hits = s.piiHits || maskSegments(segs).hits;
+      let findings = hits.map((h) => ({ ...h, owner: 'unknown', initiatedBy: 'unclear', verdict: h.severity === 'critical' ? 'violation' : 'risky', note: '' }));
+      let summary = '';
+      if (claudeEnabled() && !DEMO && segs.length) {
+        const j = await judgePrivacy({ segments: segs, speakers: s.speakers, hits, languages: s.languages });
+        summary = j.summary;
+        const byRef = new Map(j.findings.filter((f) => f.ref !== 'new').map((f) => [Number(f.ref) - 1, f]));
+        findings = findings.map((f, i) => (byRef.has(i) ? { ...f, owner: byRef.get(i).owner, initiatedBy: byRef.get(i).initiatedBy, verdict: byRef.get(i).verdict, note: byRef.get(i).note } : f));
+        const SEV_NEW = { address: 'medium', health: 'high', financial: 'medium', family: 'low', other: 'low' };
+        for (const f of j.findings.filter((x) => x.ref === 'new')) {
+          const line = segs.find((g) => g.id === f.lineId);
+          if (!line) continue;
+          findings.push({ type: f.type, severity: SEV_NEW[f.type] || 'medium', masked: '', lineId: f.lineId, start: line.start, speaker: line.speaker, owner: f.owner, initiatedBy: f.initiatedBy, verdict: f.verdict, note: f.note, byAI: true });
+        }
+      }
+      const rank = { violation: 3, risky: 2, ok: 1 };
+      findings.sort((a, b) => rank[b.verdict] - rank[a.verdict] || SEVERITY[b.severity] - SEVERITY[a.severity] || a.start - b.start);
+      const lineText = Object.fromEntries(segs.map((g) => [g.id, g.text]));
+      findings = findings.map((f) => ({ ...f, line: lineText[f.lineId] || '' }));
+      const counts = findings.reduce((c, f) => ({ ...c, [f.verdict]: (c[f.verdict] || 0) + 1 }), {});
+      const status = counts.violation ? 'violation' : counts.risky ? 'risky' : 'clean';
+      await store.updateSession(sessionId, (x) => { x.privacy = { status: 'ready', result: status, summary, findings, counts, masking: piiMaskingOn(), checkedAt: new Date().toISOString() }; });
+      console.log(`  privacy for ${sessionId}: ${status} (${findings.length} findings) in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    } catch (e) {
+      console.warn('privacy check failed:', e.message);
+      await store.updateSession(sessionId, (x) => { x.privacy = { status: 'error', error: e.message }; });
+    } finally { privacyJobs.delete(sessionId); }
+  })();
+  privacyJobs.set(sessionId, job);
+  return marked;
+}
+app.post('/api/sessions/:id/privacy', wrap(async (req, res) => {
+  const s = await loadOr404(req, res);
+  if (!s) return;
+  res.json(publicSession(req, await startPrivacy(s.id)));
+}));
+
 // ---------------------------------------------------------------- team: Slack / Discord / webhooks
 const teamErr = (res, e, next) => (e instanceof IntegrationError ? res.status(e.status).json({ error: e.message }) : next(e));
 app.get('/api/integrations', wrap(async (req, res) => res.json(publicConfig(await getConfig(req.user.id)))));
@@ -691,13 +794,36 @@ app.post('/api/actions/remind', async (req, res, next) => {
 });
 
 // ---------------------------------------------------------------- Vinxa agent in Slack
-mountSlackBot(app, { linkFor: shareUrl });
+mountSlackBot(app, { linkFor: shareUrl, hooks: { interaction: announce.onSlackInteraction, threadMessage: announce.onSlackThreadMessage } });
 app.get('/api/slack/agent', wrap(async (req, res) => res.json({ enabled: slackBotEnabled(), links: await slackLinksFor(req.user.id) })));
 app.post('/api/slack/agent/code', wrap(async (req, res) => {
   if (!slackBotEnabled()) return res.status(503).json({ error: 'The Slack bot is not set up on this server yet (SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET). See SLACK_BOT.md.' });
   res.json(await newLinkCode(req.user.id));
 }));
 app.delete('/api/slack/agent', wrap(async (req, res) => { await unlinkSlack(req.user.id); res.json({ ok: true }); }));
+
+// ---------------------------------------------------------------- announcements: send a brief, then track it
+const annErr = (res, e, next) => (e.status ? res.status(e.status).json({ error: e.message }) : next(e));
+const myAnn = async (req, res) => { const a = await announce.getAnnouncement(req.params.aid); if (!a || a.ownerId !== req.user.id) { res.status(404).json({ error: 'Not found' }); return null; } return a; };
+app.get('/api/announcements', wrap(async (req, res) => res.json(await announce.listFor(req.user.id))));
+app.get('/api/announcements/:aid', wrap(async (req, res) => { const a = await myAnn(req, res); if (a) res.json(await announce.detail(a)); }));
+app.post('/api/announcements', async (req, res, next) => {
+  try { res.status(201).json(await announce.detail(await announce.createAnnouncement(req.user, req.body || {}, baseUrl(req)))); } catch (e) { annErr(res, e, next); }
+});
+app.post('/api/announcements/:aid/nudge', async (req, res, next) => {
+  try { const a = await myAnn(req, res); if (a) res.json(await announce.detail(await announce.nudge(a.id))); } catch (e) { annErr(res, e, next); }
+});
+app.post('/api/announcements/:aid/cancel', async (req, res, next) => {
+  try { res.json(await announce.detail(await announce.cancel(req.user.id, req.params.aid))); } catch (e) { annErr(res, e, next); }
+});
+app.delete('/api/announcements/:aid', wrap(async (req, res) => { await announce.remove(req.user.id, req.params.aid); res.json({ ok: true }); }));
+app.get('/api/slack/channels', wrap(async (req, res) => {
+  try { res.json({ enabled: slackBotEnabled(), channels: await announce.slackChannels() }); }
+  catch (e) { res.json({ enabled: slackBotEnabled(), channels: [], error: e.message }); }
+}));
+app.post('/api/digest/send', async (req, res, next) => {
+  try { res.json(await announce.sendDigest(req.user.id, await getConfig(req.user.id), baseUrl(req))); } catch (e) { teamErr(res, e, next); }
+});
 
 // ---------------------------------------------------------------- MCP: agents read meetings and post to the team
 app.post('/mcp', mcpHandler({ userFromRequest, linkFor: shareUrl }));
@@ -707,6 +833,7 @@ app.all('/mcp', (_req, res) => res.status(405).set('Allow', 'POST').json({ jsonr
 app.get('/s/:id', wrap(async (req, res) => {
   const s = await store.getSession(req.params.id);
   if (!s) return res.status(404).send('<h1 style="font-family:sans-serif">Notes not found</h1>');
+  if (req.query.a) announce.recordOpen(String(req.query.a), s.id, req.get('user-agent') || '').catch(() => {});
   res.type('html').send(renderSharePage(s));
 }));
 
@@ -817,15 +944,78 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ error: err.message || 'Server error' });
 });
 
+/** One-time: encrypt anything still stored as plaintext (data from before encryption at rest). */
+async function migrateToEncrypted() {
+  const D = store.DATA_DIR;
+  let n = 0;
+  const ls = (d) => fs.readdir(d).catch(() => []);
+  const isTemp = (f) => /\.(clean|whisper|stt)\.|\.part$|^concat\.txt$|\.(wav|json)$/.test(f) && !f.endsWith('.enc');
+  for (const id of await ls(path.join(D, 'sessions'))) {
+    const dir = store.sessionDir(id);
+    for (const f of await ls(dir)) {
+      if (f === 'session.json' || /^(full|recap-[a-f0-9]+|recap)\.mp3$/.test(f)) { await vault.sealSessionFile(dir, id, path.join(dir, f)); n++; }
+      else if (f === 'concat.txt') await fs.rm(path.join(dir, f), { force: true });
+    }
+    for (const f of await ls(store.chunksDir(id))) {
+      const p = path.join(store.chunksDir(id), f);
+      if (f.endsWith('.enc')) continue;
+      if (isTemp(f)) { await fs.rm(p, { force: true }); continue; }
+      await vault.sealSessionFile(dir, id, p, `chunks/${f}`); n++;
+    }
+  }
+  for (const f of ['users.json', 'tokens.json', 'integrations.json', 'checklists.json', 'announcements.json', 'slack-links.json']) {
+    const p = path.join(D, f);
+    if (await fs.access(p).then(() => true, () => false)) { await vault.writeJson(p, await vault.readJson(p, null)); n++; }
+  }
+  for (const f of await ls(path.join(D, 'projects'))) {
+    if (!f.endsWith('.json')) continue;
+    const p = path.join(D, 'projects', f);
+    await vault.writeJson(p, await vault.readJson(p, null)); n++;
+  }
+  for (const f of await ls(path.join(D, 'tts'))) {
+    if (!f.endsWith('.mp3')) continue;
+    const p = path.join(D, 'tts', f);
+    await vault.writeBlob(p, await fs.readFile(p)); await fs.rm(p, { force: true }); n++;
+  }
+  await fs.rm(path.join(D, 'tmp'), { recursive: true, force: true }); // old upload folder
+  if (n) console.log(`  🔐 Encrypted ${n} existing file${n > 1 ? 's' : ''} at rest`);
+}
+
+/** One-time: mask personal numbers in meetings stored before PII masking existed. */
+async function migratePiiMasking() {
+  if (!piiMaskingOn()) return;
+  let n = 0;
+  for (const s of await store.listSessions()) {
+    if (s.piiMasked) continue;
+    await store.updateSession(s.id, (x) => {
+      const t = maskSegments(x.transcript || []);
+      x.transcript = t.segments;
+      x.piiHits = t.hits;
+      x.liveTranscript = maskSegments(x.liveTranscript || []).segments;
+      if (x.notes) x.notes = maskDeep(x.notes);
+      if (x.notesByLang) x.notesByLang = maskDeep(x.notesByLang);
+      x.piiMasked = true;
+      if (t.hits.length) n++;
+    });
+  }
+  if (n) console.log(`  🛡  Masked personal data in ${n} earlier meeting${n > 1 ? 's' : ''}`);
+}
+
+const keyFrom = vault.initKeys(store.DATA_DIR);
+await vault.wipeWork();
 await store.init();
+await migrateToEncrypted();
+await migratePiiMasking();
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`\n  Vinxa API  →  http://localhost:${PORT}`);
   console.log(`  Claude: ${claudeEnabled() ? 'on' : 'off'} · Speech-to-text: ${sttEnabled() ? sttLabel() : 'off'} · ElevenLabs voice: ${elevenEnabled() ? 'on' : 'off'}${DEMO ? ' · DEMO MODE' : ''}\n`);
+  console.log(`  Encryption at rest → AES-256-GCM · key: ${keyFrom}`);
   console.log(`  MCP tools  →  POST http://localhost:${PORT}/mcp (Bearer token)`);
   console.log(`  Slack agent → ${slackBotEnabled() ? '/slack/events + /slack/commands' : 'off (set SLACK_BOT_TOKEN + SLACK_SIGNING_SECRET)'}\n`);
 });
 // daily pending-task nudges to Slack / Discord / webhooks
 const BASE = (process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
+announce.startAnnouncementLoop({ baseUrl: BASE });
 startReminderLoop({
   sessionsFor: async (userId) => (await store.listSessions()).filter((x) => x.ownerId === userId),
   linkFor: (id) => `${BASE}/s/${id}`,
