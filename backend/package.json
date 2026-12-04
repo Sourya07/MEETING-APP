@@ -1,0 +1,26 @@
+{
+  "name": "vinxa-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Vinxa – the meeting fits in your pocket. Express API: ElevenLabs Scribe (STT) + TTS, Claude Opus notes.",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^5.3.0",
+    "ffmpeg-static": "^5.3.0",
+    "multer": "^2.5.0",
+    "nanoid": "^5.1.5",
+    "pptxgenjs": "^4.0.1",
+    "sherpa-onnx-node": "^2.0.3"
+  }
+}
