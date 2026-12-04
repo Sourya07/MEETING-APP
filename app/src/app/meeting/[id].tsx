@@ -7,6 +7,7 @@ import { goBack, useHardwareBackFallback } from '../../lib/nav';
 import * as Haptics from 'expo-haptics';
 import { Avatar, Button, Card, Chip, Empty, HeroCard, IconButton, Pills, PriorityTag, T, TypingDots, tap } from '../../components/ui';
 import { ShareSheet } from '../../components/ShareSheet';
+import { ComplianceTab } from '../../components/ComplianceTab';
 import { NewsTab } from '../../components/NewsTab';
 import { ProjectPicker } from '../../components/ProjectBits';
 import { AnimatedBar, Appear, CountUp, Pop } from '../../components/motion';
@@ -21,7 +22,7 @@ import { cachedVoice } from '../../lib/voiceCache';
 import type { ChatMsg, ForYou, Session } from '../../lib/types';
 import { LANGUAGES, langLabel } from '../../lib/languages';
 
-type Tab = 'recap' | 'actions' | 'qa' | 'news' | 'transcript' | 'ask';
+type Tab = 'recap' | 'actions' | 'check' | 'qa' | 'news' | 'transcript' | 'ask';
 
 const SENTIMENT = {
   positive: { color: colors.green, icon: 'happy' },
@@ -264,11 +265,12 @@ export default function Meeting() {
             items={([
               { key: 'recap', label: 'Recap' },
               { key: 'actions', label: 'Actions', count: openActions },
+              { key: 'check', label: s.compliance?.status === 'ready' ? `Compliance ${s.compliance.score}%` : 'Compliance' },
               { key: 'qa', label: 'Q&A' },
               { key: 'news', label: 'News' },
               { key: 'transcript', label: 'Transcript' },
               { key: 'ask', label: 'Ask ✦' },
-            ] as { key: Tab; label: string; count?: number }[]).filter((x) => !s.draft || (x.key !== 'news' && x.key !== 'ask'))}
+            ] as { key: Tab; label: string; count?: number }[]).filter((x) => !s.draft || (x.key !== 'news' && x.key !== 'ask' && x.key !== 'check'))}
           />
 
           <Reanimated.View key={tab} entering={FadeIn.duration(240)} style={{ paddingHorizontal: 20, paddingTop: 20 }}>
@@ -434,6 +436,9 @@ export default function Meeting() {
                 <Button kind="ghost" icon="sparkles" label="Ask Vinxa your own question" onPress={() => setTab('ask')} style={{ marginTop: 8 }} />
               </>
             )}
+
+            {/* ---------------- COMPLIANCE */}
+            {tab === 'check' && <ComplianceTab session={s} onUpdate={save} onJump={() => setTab('transcript')} />}
 
             {/* ---------------- NEWS */}
             {tab === 'news' && <NewsTab sessionId={s.id} />}

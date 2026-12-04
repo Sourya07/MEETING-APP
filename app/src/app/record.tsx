@@ -18,7 +18,7 @@ import { LOCALE_LABEL, speechLocale } from '../lib/googleSpeech';
 import { MODELS, isModelReady, type ModelId } from '../lib/onDevice';
 import type { Segment, Template } from '../lib/types';
 import { getProfile, type Profile } from '../lib/storage';
-import { api } from '../lib/api';
+import { api, setNextChecklist, type Checklist } from '../lib/api';
 import { langLabel, spokenLangs } from '../lib/languages';
 import { Appear, Breathe, Pop, PressScale, PulseRings, layout } from '../components/motion';
 import Reanimated, { FadeInDown, ZoomIn } from 'react-native-reanimated';
@@ -60,6 +60,17 @@ function ReadyCheck({ tplId, projectId, profile, onGo }: { tplId?: string; proje
   const tpl = templateById(tplId);
   const [projectName, setProjectName] = useState<string | null>(null);
   const [count, setCount] = useState<number | null>(null);
+  // compliance: score this meeting against a checklist once the notes are ready
+  const [lists, setLists] = useState<Checklist[]>([]);
+  const [checklist, setChecklist] = useState<Checklist | null>(null);
+  useEffect(() => { setNextChecklist(null); api.checklists().then((r) => setLists(r.checklists)).catch(() => {}); }, []);
+  const pickChecklist = () => {
+    Alert.alert('Compliance check', 'Score this meeting against a checklist after it ends:', [
+      ...lists.map((l) => ({ text: l.name, onPress: () => { setChecklist(l); setNextChecklist(l.id); } })),
+      { text: 'No check', onPress: () => { setChecklist(null); setNextChecklist(null); } },
+      { text: 'Manage checklists…', onPress: () => router.push('/checklists') },
+    ]);
+  };
   useEffect(() => { if (projectId) api.getProject(projectId).then((p) => setProjectName(p.name)).catch(() => {}); }, [projectId]);
   useEffect(() => {
     if (count === null) return;
@@ -120,6 +131,12 @@ function ReadyCheck({ tplId, projectId, profile, onGo }: { tplId?: string; proje
                     <T style={{ color: '#fff', fontFamily: font.semibold, maxWidth: '55%', textAlign: 'right' }} numberOfLines={1}>{r.value}</T>
                   </View>
                 ))}
+                <Pressable onPress={pickChecklist} style={[s.readyRow, { borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.08)' }]}>
+                  <Ionicons name="shield-checkmark-outline" size={18} color={checklist ? '#4AB3F4' : 'rgba(255,255,255,0.7)'} />
+                  <T style={{ color: 'rgba(255,255,255,0.7)', flex: 1 }}>Compliance check</T>
+                  <T style={{ color: checklist ? '#4AB3F4' : '#fff', fontFamily: font.semibold, maxWidth: '55%', textAlign: 'right' }} numberOfLines={1}>{checklist ? checklist.name : lists.length ? 'Off · tap to pick' : 'Set up'}</T>
+                  <Ionicons name="chevron-forward" size={14} color="rgba(255,255,255,0.5)" />
+                </Pressable>
               </View>
             </Appear>
           </View>
