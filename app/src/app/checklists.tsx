@@ -4,6 +4,7 @@ import { ActivityIndicator, Alert, KeyboardAvoidingView, Modal, Platform, Pressa
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { router, useFocusEffect } from 'expo-router';
+import { goBack } from '../lib/nav';
 import Reanimated, { FadeInDown, LinearTransition, SlideInDown } from 'react-native-reanimated';
 import { Button, Empty, IconButton, T, tap } from '../components/ui';
 import { Appear, PressScale } from '../components/motion';
@@ -35,7 +36,7 @@ export default function Checklists() {
   return (
     <SafeAreaView edges={['top']} style={{ flex: 1, backgroundColor: colors.bg }}>
       <View style={st.top}>
-        <IconButton name="chevron-back" size={42} onPress={() => router.back()} />
+        <IconButton name="chevron-back" size={42} onPress={() => goBack()} />
         <View style={{ flex: 1 }}>
           <T v="h3">Compliance checklists</T>
           <T v="tiny">What must be said – scored after every call, with proof</T>

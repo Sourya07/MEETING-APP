@@ -5,10 +5,12 @@ import { ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, ScrollVie
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
+import { goBack } from '../lib/nav';
 import * as Haptics from 'expo-haptics';
+import * as Clipboard from 'expo-clipboard';
 import Reanimated, { FadeInDown, LinearTransition } from 'react-native-reanimated';
 import { Avatar, Button, IconButton, T, tap } from '../components/ui';
-import { Appear } from '../components/motion';
+import { Appear, PressScale } from '../components/motion';
 import { colors, font, radius } from '../lib/theme';
 import { api, getApiBase, TEAM_TARGETS, type Integrations, type Person, type TeamTarget } from '../lib/api';
 import { getAuth } from '../lib/auth';
@@ -17,7 +19,9 @@ import { copyText } from '../lib/share';
 const HELP: Record<TeamTarget, { placeholder: string; how: string }> = {
   slack: { placeholder: 'https://hooks.slack.com/services/…', how: 'Slack → Apps → Incoming Webhooks → Add to a channel → copy the Webhook URL.' },
   discord: { placeholder: 'https://discord.com/api/webhooks/…', how: 'Discord channel → Edit channel → Integrations → Webhooks → New webhook → Copy URL.' },
-  custom: { placeholder: 'https://your-tool.com/hook', how: 'Any https URL: Zapier, Make, n8n, Google Chat, Teams workflows, your own server. Vinxa sends JSON.' },
+  teams: { placeholder: 'https://…logic.azure.com/workflows/…', how: 'Teams channel → ⋯ → Workflows → "Post to a channel when a webhook request is received" → copy the URL.' },
+  email: { placeholder: 'hr@company.com, team@company.com', how: 'Who gets announcements by email. Task owners with an email in Team are added automatically.' },
+  custom: { placeholder: 'https://your-tool.com/hook', how: 'Any https URL: Zapier, Make, n8n, Google Chat, your own server. Vinxa sends JSON.' },
 };
 
 export default function IntegrationsScreen() {
@@ -41,7 +45,7 @@ export default function IntegrationsScreen() {
   if (!cfg) {
     return (
       <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
-        {err ? <><T v="dim">{err}</T><Button small kind="ghost" label="Back" onPress={() => router.back()} /></> : <ActivityIndicator color={colors.textDim} />}
+        {err ? <><T v="dim">{err}</T><Button small kind="ghost" label="Back" onPress={() => goBack()} /></> : <ActivityIndicator color={colors.textDim} />}
       </SafeAreaView>
     );
   }
@@ -49,7 +53,7 @@ export default function IntegrationsScreen() {
   return (
     <SafeAreaView edges={['top']} style={{ flex: 1, backgroundColor: colors.bg }}>
       <View style={st.top}>
-        <IconButton name="chevron-back" size={42} onPress={() => router.back()} />
+        <IconButton name="chevron-back" size={42} onPress={() => goBack()} />
         <View style={{ flex: 1 }}>
           <T v="h3">Connected apps</T>
           <T v="tiny">Send important notes and task pings to your team</T>
@@ -57,29 +61,71 @@ export default function IntegrationsScreen() {
       </View>
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 60, gap: 14 }} keyboardShouldPersistTaps="handled">
-          {TEAM_TARGETS.map((t, i) => <HookCard key={t.key} i={i} target={t} hook={cfg[t.key]} save={save} />)}
-          <Team i={3} people={cfg.people} save={save} />
-          <Reminders i={4} cfg={cfg} save={save} />
-          <SlackAgent i={5} />
-          {mcp && <McpCard i={6} url={mcp.url} token={mcp.token} />}
+          <PressScale onPress={() => router.push('/announcements')} scaleTo={0.97} style={[st.card, { flexDirection: 'row', alignItems: 'center', gap: 12, borderColor: colors.accent + '66' }]}>
+            <View style={[st.logo, { backgroundColor: colors.accentSoft }]}><Ionicons name="megaphone" size={20} color={colors.accentBright} /></View>
+            <View style={{ flex: 1 }}>
+              <T v="title">Announcements</T>
+              <T v="tiny">Who confirmed, link opens, tasks done, questions</T>
+            </View>
+            <Ionicons name="chevron-forward" size={18} color={colors.textMute} />
+          </PressScale>
+          <SlackAgent i={0} />
+          {TEAM_TARGETS.map((t, i) => <HookCard key={t.key} i={i + 1} target={t} hook={cfg[t.key]} save={save} />)}
+          <Team i={6} people={cfg.people} save={save} />
+          <Reminders i={7} cfg={cfg} save={save} />
+          <Digest i={8} cfg={cfg} save={save} />
+          {mcp && <McpCard i={9} url={mcp.url} token={mcp.token} />}
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
 
+// Quick check of a pasted link before it's sent, so a half-copied URL is caught while typing.
+const LINK_OK: Partial<Record<TeamTarget, RegExp>> = {
+  slack: /^https:\/\/hooks\.slack\.com\/(services|workflows|triggers)\/\S+\/\S+/,
+  discord: /^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d{5,}\/[\w-]{20,}/,
+  teams: /^https:\/\/\S+/,
+  custom: /^https:\/\/\S+/,
+};
+function linkState(key: TeamTarget, url: string): { ok: boolean; text: string } | null {
+  const u = url.trim();
+  if (!u || key === 'email') return null;
+  if (LINK_OK[key]!.test(u)) return { ok: true, text: 'Link looks right' };
+  if (key === 'discord' && /discord(app)?\.com\/api\/(v\d+\/)?webhooks\/?\d*\/?$/.test(u)) {
+    return { ok: false, text: 'Only the start of the link was pasted. The full link has a number and a long code after /webhooks/. In Discord tap "Copy Webhook URL" again, then use Paste below.' };
+  }
+  if (key === 'slack' && /hooks\.slack\.com\/?(services\/?)?$/.test(u)) return { ok: false, text: 'Only the start of the Slack link was pasted. Copy the whole Webhook URL again.' };
+  return { ok: false, text: `This doesn't look like a ${key === 'custom' ? 'https' : key[0].toUpperCase() + key.slice(1)} webhook link yet.` };
+}
+
 function HookCard({ i, target, hook, save }: { i: number; target: (typeof TEAM_TARGETS)[number]; hook: Integrations['slack']; save: (b: any) => Promise<Integrations> }) {
   const [open, setOpen] = useState(false);
   const [url, setUrl] = useState('');
   const [name, setName] = useState(hook.name);
+  const [replacing, setReplacing] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const isEmail = target.key === 'email';
+  const editing = !hook.connected || replacing;
+  const check = linkState(target.key, url);
 
   const run = async (key: string, fn: () => Promise<void>) => {
     setBusy(key); setMsg(null);
     try { await fn(); } catch (e: any) { setMsg({ ok: false, text: e.message }); Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {}); }
     finally { setBusy(null); }
   };
+  const paste = async () => {
+    const t = (await Clipboard.getStringAsync()).trim();
+    if (!t) return setMsg({ ok: false, text: 'The clipboard is empty. Copy the webhook link first.' });
+    setUrl(t); setMsg(null); tap();
+  };
+  const doSave = () => run('save', async () => {
+    await save({ [target.key]: { url: url.trim(), name } });
+    setUrl(''); setReplacing(false);
+    setMsg({ ok: true, text: url.trim() ? `Connected. Tap Test to send a message to ${target.label}.` : 'Saved' });
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+  });
 
   return (
     <Appear i={i}>
@@ -91,26 +137,49 @@ function HookCard({ i, target, hook, save }: { i: number; target: (typeof TEAM_T
           <View style={{ flex: 1 }}>
             <T v="title">{target.label}</T>
             <T v="tiny" style={{ color: hook.connected ? colors.green : colors.textMute }}>
-              {hook.connected ? `Connected${hook.name ? ` · #${hook.name}` : ''} · ${hook.hint}` : 'Not connected'}
+              {hook.connected ? `Connected${hook.name ? ` · ${isEmail ? '' : '#'}${hook.name}` : ''} · ${hook.hint}` : 'Not connected'}
             </T>
           </View>
           <Ionicons name={open ? 'chevron-up' : 'chevron-down'} size={18} color={colors.textMute} />
         </Pressable>
         {open && (
           <Reanimated.View entering={FadeInDown.springify().damping(18)} style={{ gap: 10, paddingTop: 4 }}>
-            <T v="tiny" style={{ lineHeight: 16 }}>{HELP[target.key].how}</T>
-            <TextInput value={url} onChangeText={setUrl} placeholder={hook.connected ? 'Paste a new URL to replace it' : HELP[target.key].placeholder}
-              placeholderTextColor={colors.textMute} autoCapitalize="none" autoCorrect={false} keyboardType="url" style={st.field} />
-            <TextInput value={name} onChangeText={setName} placeholder={target.key === 'custom' ? 'Name (e.g. Zapier)' : 'Channel name (e.g. team-sales)'}
+            {hook.connected && (
+              <View style={st.okBox}>
+                <Ionicons name="checkmark-circle" size={18} color={colors.green} />
+                <T v="small" style={{ flex: 1, color: colors.text }}>
+                  {isEmail ? `Sending to ${hook.hint}` : `Working: posts go to ${hook.name ? `#${hook.name}` : 'your channel'}`}
+                </T>
+              </View>
+            )}
+            {editing && <T v="tiny" style={{ lineHeight: 16 }}>{HELP[target.key].how}</T>}
+            {isEmail && (hook as any).available === false && (
+              <T v="tiny" style={{ color: colors.amber, lineHeight: 16 }}>Email isn't set up on the server yet: add SMTP_URL to backend/.env (e.g. Gmail with an app password).</T>
+            )}
+            {editing && (
+              <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                <TextInput value={url} onChangeText={(v) => { setUrl(v); setMsg(null); }} placeholder={HELP[target.key].placeholder}
+                  placeholderTextColor={colors.textMute} autoCapitalize="none" autoCorrect={false} keyboardType={isEmail ? 'email-address' : 'url'}
+                  style={[st.field, { flex: 1 }, check && { borderWidth: 1, borderColor: check.ok ? colors.green : colors.amber }]} />
+                {!isEmail && <Button small kind="ghost" label="Paste" icon="clipboard-outline" onPress={paste} />}
+              </View>
+            )}
+            {editing && check && <T v="tiny" style={{ color: check.ok ? colors.green : colors.amber, lineHeight: 16 }}>{check.ok ? '✓ ' : ''}{check.text}</T>}
+            <TextInput value={name} onChangeText={(v) => { setName(v); setMsg(null); }} placeholder={target.key === 'custom' ? 'Name (e.g. Zapier)' : isEmail ? 'Label (e.g. HR list)' : 'Channel name (e.g. team-sales)'}
               placeholderTextColor={colors.textMute} autoCapitalize="none" style={st.field} />
-            <View style={{ flexDirection: 'row', gap: 8 }}>
-              <Button small kind="accent" label="Save" icon="checkmark" loading={busy === 'save'} disabled={!url.trim() && !hook.connected} style={{ flex: 1 }}
-                onPress={() => run('save', async () => { await save({ [target.key]: { url: url.trim(), name } }); setUrl(''); setMsg({ ok: true, text: 'Saved' }); })} />
-              {hook.connected && (
-                <Button small kind="ghost" label="Test" icon="paper-plane" loading={busy === 'test'}
-                  onPress={() => run('test', async () => { await api.testIntegration(target.key); setMsg({ ok: true, text: `Test message sent to ${target.label}` }); Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {}); })} />
+            <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+              {(editing || name !== hook.name) && (
+                <Button small kind="accent" label={url.trim() || !hook.connected ? (hook.connected ? 'Save new link' : 'Connect') : 'Save name'} icon="checkmark" loading={busy === 'save'}
+                  disabled={(editing && !url.trim() && !hook.connected) || (!!check && !check.ok)} style={{ flex: 1 }} onPress={doSave} />
+              )}
+              {hook.connected && !replacing && (
+                <Button small kind="ghost" label="Test" icon="paper-plane" loading={busy === 'test'} style={{ flex: 1 }}
+                  onPress={() => run('test', async () => { await api.testIntegration(target.key); setMsg({ ok: true, text: `Test message sent to ${target.label}. Check the channel.` }); Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {}); })} />
               )}
               {hook.connected && (
+                <Button small kind="ghost" label={replacing ? 'Keep current' : isEmail ? 'Change' : 'Change link'} onPress={() => { tap(); setReplacing((r) => !r); setUrl(''); setMsg(null); }} />
+              )}
+              {hook.connected && !replacing && (
                 <Button small kind="ghost" label="Remove" loading={busy === 'rm'} onPress={() => run('rm', async () => { await save({ [target.key]: null }); setMsg(null); })} />
               )}
             </View>
@@ -178,7 +247,7 @@ function Reminders({ i, cfg, save }: { i: number; cfg: Integrations; save: (b: a
   const [sending, setSending] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   const r = cfg.reminders;
-  const anyConnected = cfg.slack.connected || cfg.discord.connected || cfg.custom.connected;
+  const anyConnected = TEAM_TARGETS.some((t) => cfg[t.key].connected);
   const hourLabel = (h: number) => `${((h + 11) % 12) + 1}:00 ${h < 12 ? 'AM' : 'PM'}`;
   return (
     <Appear i={i}>
@@ -210,6 +279,66 @@ function Reminders({ i, cfg, save }: { i: number; cfg: Integrations; save: (b: a
           }} />
         {!!msg && <T v="small" style={{ marginTop: 8 }}>{msg}</T>}
         {!anyConnected && <T v="tiny" style={{ marginTop: 8 }}>Connect an app above first.</T>}
+      </View>
+    </Appear>
+  );
+}
+
+const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+function Digest({ i, cfg, save }: { i: number; cfg: Integrations; save: (b: any) => Promise<Integrations> }) {
+  const d = cfg.digest;
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [channels, setChannels] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => { api.slackChannels().then((r) => setChannels(r.channels.filter((c) => c.member))).catch(() => {}); }, []);
+  const set = (patch: Partial<Integrations['digest']>) => save({ digest: { ...d, ...patch } }).catch((e) => setMsg(e.message));
+  const hourLabel = (h: number) => `${((h + 11) % 12) + 1} ${h < 12 ? 'AM' : 'PM'}`;
+  return (
+    <Appear i={i}>
+      <View style={st.card}>
+        <View style={st.cardHead}>
+          <View style={[st.logo, { backgroundColor: colors.greenSoft }]}><Ionicons name="calendar" size={20} color={colors.green} /></View>
+          <View style={{ flex: 1 }}>
+            <T v="title">Weekly digest</T>
+            <T v="tiny">AI summary of the week's meetings, decisions and open tasks</T>
+          </View>
+          <Switch value={d.enabled} onValueChange={(v) => { tap(); set({ enabled: v }); }} trackColor={{ true: colors.accent, false: colors.surface3 }} thumbColor="#fff" />
+        </View>
+        {d.enabled && (
+          <Reanimated.View entering={FadeInDown.springify().damping(18)} style={{ gap: 10, marginTop: 4 }}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+              {DAYS.map((name, k) => (
+                <Pressable key={name} onPress={() => { tap(); set({ day: k }); }} style={[st.pill, d.day === k && st.pillOn]}>
+                  <T v="small" style={{ color: d.day === k ? colors.black : colors.text }}>{name}</T>
+                </Pressable>
+              ))}
+            </ScrollView>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+              <IconButton name="remove" size={34} onPress={() => set({ hour: (d.hour + 23) % 24 })} />
+              <T v="title" style={{ flex: 1, textAlign: 'center' }}>{DAYS[d.day]} · {hourLabel(d.hour)}</T>
+              <IconButton name="add" size={34} onPress={() => set({ hour: (d.hour + 1) % 24 })} />
+            </View>
+            {channels.length > 0 && (
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+                <Pressable onPress={() => set({ slackChannel: '' })} style={[st.pill, !d.slackChannel && st.pillOn]}><T v="small" style={{ color: !d.slackChannel ? colors.black : colors.text }}>Connected apps only</T></Pressable>
+                {channels.map((c) => (
+                  <Pressable key={c.id} onPress={() => set({ slackChannel: c.id })} style={[st.pill, d.slackChannel === c.id && st.pillOn]}>
+                    <T v="small" style={{ color: d.slackChannel === c.id ? colors.black : colors.text }}>+ #{c.name}</T>
+                  </Pressable>
+                ))}
+              </ScrollView>
+            )}
+            <T v="tiny">Goes to every connected app{d.slackChannel ? ' and the Slack channel' : ''}.</T>
+          </Reanimated.View>
+        )}
+        <Button small kind="ghost" label="Send this week's digest now" icon="paper-plane" loading={busy} style={{ marginTop: 12 }}
+          onPress={async () => {
+            setBusy(true); setMsg(null);
+            try { const r = await api.sendDigest(); setMsg(r.nothing ? 'No meetings in the last 7 days' : `Sent to ${r.sent.join(', ')}`); }
+            catch (e: any) { setMsg(e.message); }
+            setBusy(false);
+          }} />
+        {!!msg && <T v="small" style={{ marginTop: 8 }}>{msg}</T>}
       </View>
     </Appear>
   );
@@ -293,7 +422,10 @@ const st = StyleSheet.create({
   card: { backgroundColor: colors.surface, borderRadius: radius.lg, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.border, padding: 14 },
   cardHead: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 6 },
   logo: { width: 42, height: 42, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
+  okBox: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: colors.greenSoft, borderRadius: radius.md, padding: 10 },
   field: { backgroundColor: colors.surface2, borderRadius: radius.md, height: 46, paddingHorizontal: 14, color: colors.text, fontFamily: font.medium, fontSize: 14 },
   person: { paddingVertical: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border },
+  pill: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: colors.surface2 },
+  pillOn: { backgroundColor: colors.white },
   code: { backgroundColor: colors.bg, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.border, padding: 12, marginTop: 10 },
 });

@@ -1,22 +1,41 @@
-// "Send to team": an editable, important-only update for one meeting, written by AI, changed by hand or by chatting
-// with the AI ("shorter", "add pricing"), then posted to Slack / Discord / a webhook. Owners of the picked tasks
-// get @mentioned so they're notified about their own assignment.
+// "Send to team": an announcement about one meeting. The AI writes the important points (edit by hand or by chat,
+// or start from a template); post it to Slack channels via the Vinxa bot (with ✅ Got it / Mark done buttons and
+// tracking) and/or Slack, Discord, Teams, email or a webhook – each in its own language, now, later, or after approval.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { router, useLocalSearchParams } from 'expo-router';
+import { goBack } from '../../lib/nav';
 import * as Haptics from 'expo-haptics';
 import Reanimated, { FadeIn, FadeInDown, LinearTransition } from 'react-native-reanimated';
 import { Avatar, Button, IconButton, PriorityTag, T, tap } from '../../components/ui';
 import { Appear, PressScale } from '../../components/motion';
 import { colors, font, radius } from '../../lib/theme';
-import { api, TEAM_TARGETS, type Person, type TeamTarget, type TeamUpdate } from '../../lib/api';
+import { api, TEAM_TARGETS, type Destination, type Person, type SlackChannel, type TeamUpdate } from '../../lib/api';
+import { LANGUAGES } from '../../lib/languages';
 import { findPerson, pingWhere } from '../../lib/team';
 import { timeAgo } from '../../lib/format';
 import type { Segment, Session } from '../../lib/types';
 
-const QUICK = ['Shorter', 'Only decisions', 'More detail', 'Friendlier tone', 'Write in Hindi', 'Bullet points only'];
+const QUICK = ['Shorter', 'Only decisions', 'More detail', 'Friendlier tone', 'Bullet points only'];
+const TEMPLATES: { label: string; icon: any; instruction: string }[] = [
+  { label: 'All-hands summary', icon: 'megaphone', instruction: 'Rewrite as an all-hands announcement for the whole company: a friendly opening line, what was decided, what changes for everyone, and what people need to do.' },
+  { label: 'Policy update', icon: 'document-text', instruction: 'Rewrite as an HR policy update: what is changing, from when, who it applies to, and what employees must do. Formal and clear.' },
+  { label: 'Client call brief', icon: 'briefcase', instruction: 'Rewrite as a client call brief for the account team: client situation, what was agreed, risks, and next steps.' },
+  { label: 'Daily standup', icon: 'sunny', instruction: 'Rewrite as a short standup update: done, doing next, blockers. Three short sections.' },
+];
+const NUDGE = [{ h: 0, label: 'Off' }, { h: 4, label: '4 h' }, { h: 24, label: '24 h' }, { h: 48, label: '2 days' }];
+const at9 = (days: number) => { const d = new Date(); d.setDate(d.getDate() + days); d.setHours(9, 0, 0, 0); return d; };
+const nextMonday = () => { const d = at9(1); while (d.getDay() !== 1) d.setDate(d.getDate() + 1); return d; };
+const WHEN: { key: string; label: string; at: () => Date | null }[] = [
+  { key: 'now', label: 'Now', at: () => null },
+  { key: '1h', label: 'In 1 hour', at: () => new Date(Date.now() + 3600_000) },
+  { key: 'tom', label: 'Tomorrow 9 AM', at: () => at9(1) },
+  { key: 'mon', label: 'Monday 9 AM', at: nextMonday },
+];
+const langShort = (code?: string | null) => (code ? LANGUAGES.find((l) => l.code === code)?.flag + ' ' + LANGUAGES.find((l) => l.code === code)?.label : 'As written');
+const nextLang = (code?: string | null) => { const order = [null, ...LANGUAGES.map((l) => l.code)]; return order[(order.indexOf((code ?? null) as any) + 1) % order.length] as string | null; };
 
 export default function TeamUpdateScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -28,7 +47,15 @@ export default function TeamUpdateScreen() {
   const [ask, setAsk] = useState('');
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [notify, setNotify] = useState(true);
-  const [targets, setTargets] = useState<Set<TeamTarget>>(new Set());
+  // where it goes: key "slackbot:C123" or a webhook type → destination with its own language
+  const [dests, setDests] = useState<Record<string, Destination>>({});
+  const [channels, setChannels] = useState<SlackChannel[] | null>(null);
+  const [botOn, setBotOn] = useState(false);
+  const [showAllChannels, setShowAllChannels] = useState(false);
+  const [ack, setAck] = useState(true);
+  const [nudgeH, setNudgeH] = useState(24);
+  const [when, setWhen] = useState('now');
+  const [approver, setApprover] = useState<Person | null>(null);
   const [quotes, setQuotes] = useState(false);
   const [sending, setSending] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -56,7 +83,8 @@ export default function TeamUpdateScreen() {
         const [u, s] = await Promise.all([api.teamUpdate(id), api.getSession(id)]);
         setInfo(u); setSession(s); setText(u.text);
         setPicked(new Set(u.actions.map((a) => a.id)));
-        setTargets(new Set(u.connected));
+        setDests(Object.fromEntries(u.connected.map((t) => [t, { type: t, lang: null }])));
+        api.slackChannels().then((r) => { setBotOn(r.enabled); setChannels(r.channels); }).catch(() => setChannels([]));
         if (u.ai) aiWrite('', ''); // replace the quick draft with an AI one, important points only
       } catch (e: any) { setErr(e.message); }
     })();
@@ -81,17 +109,22 @@ export default function TeamUpdateScreen() {
     setHistory(history.slice(0, -1));
   };
 
+  const toggleDest = (key: string, d: Destination) => { tap(); setDests((x) => { const n = { ...x }; if (n[key]) delete n[key]; else n[key] = d; return n; }); };
+  const cycleLang = (key: string) => { tap(); setDests((x) => ({ ...x, [key]: { ...x[key], lang: nextLang(x[key].lang) } })); };
+  const hasBot = Object.values(dests).some((d) => d.type === 'slackbot');
+
   const send = async () => {
-    if (!id || !targets.size) return;
+    if (!id || !Object.keys(dests).length) return;
     setSending(true); setResult(null);
     try {
-      const r = await api.pushToTeam(id, { text, targets: [...targets], actionIds: [...picked], notifyAssignees: notify });
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      const where = r.sent.map((t) => TEAM_TARGETS.find((x) => x.key === t)?.label).join(', ');
-      const who = r.mentioned.length ? ` · notified ${r.mentioned.join(', ')}` : '';
-      const failed = r.failed.length ? ` · failed: ${r.failed.map((f) => f.target).join(', ')}` : '';
-      setResult({ ok: true, msg: `Sent to ${where}${who}${failed}` });
-      if (r.pushes) setInfo((x) => (x ? { ...x, pushes: r.pushes! } : x));
+      const at = WHEN.find((w) => w.key === when)!.at();
+      const a = await api.createAnnouncement({
+        sessionId: id, text, actionIds: notify ? [...picked] : [], destinations: Object.values(dests),
+        ackRequired: ack, nudgeAfterHours: ack ? nudgeH : 0, scheduleAt: at ? at.toISOString() : null,
+        approver: approver?.slack ? { name: approver.name, slack: approver.slack } : null,
+      });
+      Haptics.notificationAsync(a.status === 'failed' ? Haptics.NotificationFeedbackType.Error : Haptics.NotificationFeedbackType.Success).catch(() => {});
+      router.replace(`/announcements/${a.id}`);
     } catch (e: any) {
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
       setResult({ ok: false, msg: e.message });
@@ -101,20 +134,22 @@ export default function TeamUpdateScreen() {
   if (!info) {
     return (
       <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
-        {err ? <><T v="dim">{err}</T><Button small kind="ghost" label="Back" onPress={() => router.back()} /></> : <ActivityIndicator color={colors.textDim} />}
+        {err ? <><T v="dim">{err}</T><Button small kind="ghost" label="Back" onPress={() => goBack()} /></> : <ActivityIndicator color={colors.textDim} />}
       </SafeAreaView>
     );
   }
 
-  const none = info.connected.length === 0;
+  const none = info.connected.length === 0 && !botOn;
+  const chList = (channels || []).filter((c) => showAllChannels || c.member || dests[`slackbot:${c.id}`]);
+  const approvers = info.people.filter((p) => p.slack);
   const people: Person[] = info.people;
 
   return (
     <SafeAreaView edges={['top']} style={{ flex: 1, backgroundColor: colors.bg }}>
       <View style={st.top}>
-        <IconButton name="chevron-back" size={42} onPress={() => router.back()} />
+        <IconButton name="chevron-back" size={42} onPress={() => goBack()} />
         <View style={{ flex: 1 }}>
-          <T v="h3">Send to team</T>
+          <T v="h3">Announce to team</T>
           <T v="tiny" numberOfLines={1}>{session?.notes?.title || session?.title}</T>
         </View>
         {history.length > 0 && <IconButton name="arrow-undo" size={42} onPress={undo} />}
@@ -150,6 +185,14 @@ export default function TeamUpdateScreen() {
           {/* chat with the AI to change it */}
           {info.ai && (
             <Appear i={1}>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, marginBottom: 8 }}>
+                {TEMPLATES.map((t) => (
+                  <PressScale key={t.label} onPress={() => { tap(); revise(t.instruction); }} scaleTo={0.94} style={[st.quick, { flexDirection: 'row', alignItems: 'center', gap: 6, borderColor: colors.accent + '66' }]}>
+                    <Ionicons name={t.icon} size={14} color={colors.accentBright} />
+                    <T v="small" style={{ color: colors.text }}>{t.label}</T>
+                  </PressScale>
+                ))}
+              </ScrollView>
               <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
                 {QUICK.map((q) => (
                   <PressScale key={q} onPress={() => { tap(); revise(q); }} scaleTo={0.94} style={st.quick}>
@@ -229,32 +272,77 @@ export default function TeamUpdateScreen() {
 
           {/* where */}
           <Appear i={4}>
-            <T v="eyebrow" style={{ color: colors.textMute, marginBottom: 10 }}>Send to</T>
+            <T v="eyebrow" style={{ color: colors.textMute, marginBottom: 10 }}>Post to</T>
             {none ? (
               <PressScale onPress={() => router.push('/integrations')} scaleTo={0.97} style={[st.box, { padding: 16, flexDirection: 'row', alignItems: 'center', gap: 12 }]}>
                 <Ionicons name="link" size={20} color={colors.accentBright} />
                 <View style={{ flex: 1 }}>
-                  <T v="title" style={{ fontSize: 15 }}>Connect Slack, Discord or a webhook</T>
+                  <T v="title" style={{ fontSize: 15 }}>Connect Slack, Discord, Teams or email</T>
                   <T v="tiny">Takes a minute. Paste the webhook link once.</T>
                 </View>
                 <Ionicons name="chevron-forward" size={18} color={colors.textMute} />
               </PressScale>
             ) : (
-              <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap' }}>
-                {TEAM_TARGETS.filter((t) => info.connected.includes(t.key)).map((t) => {
-                  const on = targets.has(t.key);
-                  return (
-                    <PressScale key={t.key} scaleTo={0.93} onPress={() => { tap(); setTargets((s) => { const n = new Set(s); on ? n.delete(t.key) : n.add(t.key); return n; }); }}
-                      style={[st.target, on && { borderColor: t.color, backgroundColor: t.color + '22' }]}>
-                      <Ionicons name={t.icon as any} size={18} color={on ? t.color : colors.textDim} />
-                      <T style={{ color: on ? colors.white : colors.textDim, fontFamily: font.bold, fontSize: 14 }}>{t.label}</T>
-                      {on && <Ionicons name="checkmark" size={16} color={t.color} />}
-                    </PressScale>
-                  );
-                })}
+              <View style={st.box}>
+                {botOn && (
+                  <>
+                    <View style={st.groupHead}>
+                      <Ionicons name="logo-slack" size={15} color="#E01E5A" />
+                      <T v="tiny" style={{ flex: 1, fontFamily: font.bold, color: colors.textDim }}>SLACK CHANNELS · with ✅ buttons & tracking</T>
+                      {!!channels?.length && <Pressable onPress={() => setShowAllChannels((v) => !v)} hitSlop={8}><T v="tiny" style={{ color: colors.accentBright }}>{showAllChannels ? 'Fewer' : 'All channels'}</T></Pressable>}
+                    </View>
+                    {channels === null && <ActivityIndicator color={colors.textDim} style={{ padding: 10 }} />}
+                    {chList.map((c) => {
+                      const key = `slackbot:${c.id}`;
+                      const d = dests[key];
+                      return (
+                        <DestRow key={key} on={!!d} icon={c.private ? 'lock-closed' : 'chatbubbles'} color="#E01E5A" label={`#${c.name}`} sub={`${c.members} members${c.member ? '' : ' · bot not in channel'}`}
+                          lang={d?.lang} onToggle={() => toggleDest(key, { type: 'slackbot', channel: c.id, channelName: c.name, lang: null })} onLang={() => cycleLang(key)} />
+                      );
+                    })}
+                    {channels?.length === 0 && <T v="tiny" style={{ padding: 12 }}>No channels found. Invite the bot with /invite @Vinxa.</T>}
+                  </>
+                )}
+                {info.connected.length > 0 && (
+                  <View style={st.groupHead}>
+                    <Ionicons name="git-network-outline" size={15} color={colors.textDim} />
+                    <T v="tiny" style={{ flex: 1, fontFamily: font.bold, color: colors.textDim }}>CONNECTED APPS · delivery + link opens</T>
+                  </View>
+                )}
+                {TEAM_TARGETS.filter((t) => info.connected.includes(t.key)).map((t) => (
+                  <DestRow key={t.key} on={!!dests[t.key]} icon={t.icon} color={t.color} label={t.label} sub={t.key === 'email' ? 'Recipients + task owners' : 'Webhook'}
+                    lang={dests[t.key]?.lang} onToggle={() => toggleDest(t.key, { type: t.key, lang: null })} onLang={() => cycleLang(t.key)} />
+                ))}
               </View>
             )}
           </Appear>
+
+          {/* tracking, timing, approval */}
+          {!none && (
+            <Appear i={5}>
+              <View style={[st.box, { padding: 14, gap: 14 }]}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  <Ionicons name="checkmark-done-circle" size={20} color={colors.green} />
+                  <View style={{ flex: 1 }}>
+                    <T v="title" style={{ fontSize: 15 }}>Ask people to confirm</T>
+                    <T v="tiny">{hasBot ? 'Adds a ✅ Got it button and tracks who pressed it' : 'Works on Slack channels posted by the Vinxa bot'}</T>
+                  </View>
+                  <Pressable onPress={() => { tap(); setAck((v) => !v); }} hitSlop={8}>
+                    <Ionicons name={ack ? 'toggle' : 'toggle-outline'} size={34} color={ack ? colors.accent : colors.textMute} />
+                  </Pressable>
+                </View>
+                {ack && hasBot && (
+                  <Choice label="Nudge people who haven't confirmed after" items={NUDGE.map((n) => ({ key: String(n.h), label: n.label }))} value={String(nudgeH)} onChange={(k) => setNudgeH(Number(k))} />
+                )}
+                <Choice label="Send" items={WHEN.map((w) => ({ key: w.key, label: w.label }))} value={when} onChange={setWhen} />
+                {botOn && (
+                  <Choice label="Approval before posting" items={[{ key: '', label: 'Not needed' }, ...approvers.map((p) => ({ key: p.slack!, label: p.name }))]}
+                    value={approver?.slack || ''} onChange={(k) => setApprover(approvers.find((p) => p.slack === k) || null)} />
+                )}
+                {botOn && !approvers.length && <T v="tiny">To use approval, add the approver with their Slack ID in Connected apps → Team.</T>}
+              </View>
+            </Appear>
+          )}
 
           {result && (
             <Reanimated.View entering={FadeInDown.springify().damping(16)} style={[st.result, { borderColor: result.ok ? colors.green : colors.red, backgroundColor: result.ok ? colors.greenSoft : colors.redSoft }]}>
@@ -264,16 +352,19 @@ export default function TeamUpdateScreen() {
           )}
 
           {info.pushes.length > 0 && (
-            <T v="tiny" style={{ textAlign: 'center' }}>
-              Last sent {timeAgo(info.pushes[info.pushes.length - 1].at)}{info.pushes[info.pushes.length - 1].via === 'mcp' ? ' by an AI agent (MCP)' : ''}
-            </T>
+            <Pressable onPress={() => router.push('/announcements')}>
+              <T v="tiny" style={{ textAlign: 'center' }}>
+                Last sent {timeAgo(info.pushes[info.pushes.length - 1].at)}{info.pushes[info.pushes.length - 1].via === 'mcp' ? ' by an AI agent (MCP)' : ''} · <T v="tiny" style={{ color: colors.accentBright }}>See announcements</T>
+              </T>
+            </Pressable>
           )}
         </ScrollView>
 
         <View style={st.footer}>
           <Button
-            label={sending ? 'Sending…' : targets.size ? `Send to ${[...targets].map((t) => TEAM_TARGETS.find((x) => x.key === t)?.label).join(' + ')}` : 'Pick where to send'}
-            icon="paper-plane" kind="accent" loading={sending} disabled={!targets.size || !!writing || (!text.trim() && !(notify && picked.size))}
+            label={sending ? 'Sending…' : !Object.keys(dests).length ? 'Pick where to post' : approver ? `Send to ${approver.name} for approval` : when !== 'now' ? `Schedule · ${WHEN.find((w) => w.key === when)!.label}` : `Post to ${Object.keys(dests).length} channel${Object.keys(dests).length > 1 ? 's' : ''}`}
+            icon={approver ? 'shield-checkmark' : when !== 'now' ? 'time' : 'megaphone'} kind="accent" loading={sending}
+            disabled={!Object.keys(dests).length || !!writing || (!text.trim() && !(notify && picked.size))}
             onPress={send}
           />
         </View>
@@ -282,7 +373,47 @@ export default function TeamUpdateScreen() {
   );
 }
 
+function DestRow({ on, icon, color, label, sub, lang, onToggle, onLang }: { on: boolean; icon: any; color: string; label: string; sub: string; lang?: string | null; onToggle: () => void; onLang: () => void }) {
+  return (
+    <Pressable onPress={onToggle} style={st.dest}>
+      <Ionicons name={on ? 'checkbox' : 'square-outline'} size={22} color={on ? color : colors.textMute} />
+      <Ionicons name={icon} size={17} color={on ? color : colors.textDim} />
+      <View style={{ flex: 1 }}>
+        <T v="title" style={{ fontSize: 14.5 }} numberOfLines={1}>{label}</T>
+        <T v="tiny" numberOfLines={1}>{sub}</T>
+      </View>
+      {on && (
+        <Pressable onPress={onLang} hitSlop={6} style={st.lang}>
+          <T v="tiny" style={{ color: colors.text, fontFamily: font.semibold }}>{langShort(lang)}</T>
+        </Pressable>
+      )}
+    </Pressable>
+  );
+}
+
+function Choice({ label, items, value, onChange }: { label: string; items: { key: string; label: string }[]; value: string; onChange: (k: string) => void }) {
+  return (
+    <View style={{ gap: 8 }}>
+      <T v="small">{label}</T>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+        {items.map((it) => {
+          const on = it.key === value;
+          return (
+            <PressScale key={it.key || 'none'} onPress={() => { tap(); onChange(it.key); }} scaleTo={0.94}
+              style={[st.quick, on && { backgroundColor: colors.white, borderColor: colors.white }]}>
+              <T v="small" style={{ color: on ? colors.black : colors.text, fontFamily: on ? font.bold : font.medium }}>{it.label}</T>
+            </PressScale>
+          );
+        })}
+      </ScrollView>
+    </View>
+  );
+}
+
 const st = StyleSheet.create({
+  groupHead: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingTop: 12, paddingBottom: 4 },
+  dest: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 12, paddingVertical: 11 },
+  lang: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: radius.pill, backgroundColor: colors.surface3 },
   top: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 8 },
   editor: { backgroundColor: colors.surface, borderRadius: radius.lg, borderWidth: 1, borderColor: colors.accent + '55', overflow: 'hidden' },
   editorHead: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 14, paddingTop: 12 },

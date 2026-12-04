@@ -39,7 +39,7 @@ export function ShareSheet({ session, visible, onClose, onUpdated }: Props) {
   };
 
   const rows: { key: string; icon: IconName; label: string; sub: string; color: string; onPress: () => void }[] = [
-    { key: 'team', icon: 'people', label: 'Send to team', sub: 'Slack, Discord or webhook · notify task owners', color: colors.accentBright, onPress: () => { tap(); onClose(); router.push(`/team/${session.id}`); } },
+    { key: 'team', icon: 'people', label: 'Announce to team', sub: 'Slack, Discord, Teams, email · track who confirmed', color: colors.accentBright, onPress: () => { tap(); onClose(); router.push(`/team/${session.id}`); } },
     { key: 'link', icon: 'link', label: 'Share link', sub: 'Anyone with the link can read the notes', color: colors.text, onPress: () => run('link', () => shareLink(session)) },
     { key: 'copy', icon: 'copy-outline', label: done === 'copy' ? 'Copied!' : 'Copy link', sub: session.shareUrl.replace(/^https?:\/\//, ''), color: colors.text, onPress: () => run('copy', () => copyLink(session), true) },
     { key: 'pdf', icon: 'document-text', label: 'Export PDF', sub: 'Summary, actions & full transcript', color: colors.text, onPress: () => run('pdf', () => sharePdf(session)) },

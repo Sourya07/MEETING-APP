@@ -247,7 +247,8 @@ export default function Me() {
                 </Item>
               </Group>
               <Group title="Team & apps" i={2}>
-                <Item icon="logo-slack" title="Connected apps" sub="Slack, Discord, webhooks, team pings, daily reminders, MCP" onPress={() => router.push('/integrations')} chevron />
+                <Item icon="megaphone" title="Announcements" sub="Who confirmed, opened and finished their tasks" onPress={() => router.push('/announcements')} chevron />
+                <Item icon="logo-slack" title="Connected apps" sub="Slack, Discord, Teams, email, webhooks, reminders, weekly digest, MCP" onPress={() => router.push('/integrations')} chevron />
                 <Item icon="shield-checkmark" title="Compliance checklists" sub="What must be said in a meeting – scored after every call" onPress={() => router.push('/checklists')} chevron />
               </Group>
               <Group title="Sync" i={3}>
