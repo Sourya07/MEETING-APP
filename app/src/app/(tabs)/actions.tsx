@@ -4,12 +4,30 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { router, useFocusEffect } from 'expo-router';
 import * as Haptics from 'expo-haptics';
-import { Avatar, Card, Empty, Pills, PriorityTag, T } from '../../components/ui';
+import { Avatar, Button, Card, Empty, Pills, PriorityTag, T } from '../../components/ui';
 import { Appear, Pop } from '../../components/motion';
 import { colors, SPEAKER_COLORS } from '../../lib/theme';
 import { api } from '../../lib/api';
 import { timeAgo } from '../../lib/format';
 import type { GlobalAction } from '../../lib/types';
+
+/** Ping every task owner on Slack / Discord / webhook about what's still open. */
+function RemindButton() {
+  const [busy, setBusy] = useState(false);
+  return (
+    <Button small kind="ghost" icon="notifications" label="Remind team" loading={busy}
+      onPress={async () => {
+        setBusy(true);
+        try {
+          const r = await api.remindTasks();
+          alert(r.nothing ? 'No pending tasks.' : `Reminder sent to ${r.sent.join(', ')}${r.mentioned.length ? `\nPinged: ${r.mentioned.join(', ')}` : ''}`);
+        } catch (e: any) {
+          if (/Connect/.test(e.message)) router.push('/integrations'); else alert(e.message);
+        }
+        setBusy(false);
+      }} />
+  );
+}
 
 type F = 'open' | 'high' | 'done';
 
@@ -58,7 +76,10 @@ export default function Actions() {
           <View style={{ marginBottom: 6 }}>
             <View style={{ paddingHorizontal: 20, paddingTop: 12 }}>
               <T v="greet">{openCount} open across {new Set(items.map((a) => a.sessionId)).size} meetings</T>
-              <T v="display" style={{ marginTop: 2 }}>Actions</T>
+              <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 2 }}>
+                <T v="display" style={{ flex: 1 }}>Actions</T>
+                {openCount > 0 && <RemindButton />}
+              </View>
             </View>
             <Pills<F>
               style={{ marginTop: 20 }}

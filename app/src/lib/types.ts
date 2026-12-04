@@ -54,6 +54,17 @@ export type Session = {
   private?: boolean;
   /** offline draft made on the phone; replaced by the real session when it syncs */
   draft?: boolean;
+  checklistId?: string | null;
+  compliance?: Compliance | null;
+};
+
+export type ComplianceStatus = 'covered' | 'partial' | 'missed' | 'clear' | 'violated';
+export type Compliance = {
+  checklistId: string; name: string; status: 'checking' | 'ready' | 'error'; error?: string;
+  score?: number; verdict?: 'pass' | 'pass_with_notes' | 'needs_review' | 'fail';
+  counts?: { total: number; missed: number; violated: number; partial: number };
+  summary?: string; checkedAt?: string;
+  items?: { id: string; text: string; kind: 'must' | 'must_not'; status: ComplianceStatus; note: string; evidence: { lineId: string; start: number; speaker: string; text: string; translation?: string }[] }[];
 };
 
 export type SessionSummary = {
@@ -71,6 +82,7 @@ export type SessionSummary = {
   pendingSync?: boolean;
   hasDraft?: boolean;
   projectId?: string | null;
+  compliance?: { score?: number; verdict?: Compliance['verdict']; status: Compliance['status']; name: string } | null;
 };
 
 export type GlobalAction = ActionItem & { sessionId: string; sessionTitle: string; createdAt: string };

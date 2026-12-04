@@ -61,6 +61,11 @@ async function req<T>(path: string, init: RequestInit & { timeoutMs?: number } =
   }
 }
 
+/** Checklist to score the next recorded meeting against (picked on the "Ready to go live?" screen). */
+let nextChecklistId: string | null = null;
+export const setNextChecklist = (id: string | null) => { nextChecklistId = id; };
+export const getNextChecklist = () => nextChecklistId;
+
 type AuthResult = { token: string; user: User; adopted?: number };
 
 export const api = {
@@ -74,7 +79,8 @@ export const api = {
   listActions: () => req<GlobalAction[]>('/api/actions'),
   getSession: (id: string) => req<Session>(`/api/sessions/${id}`),
   createSession: (body: { title?: string; template?: string; context?: string; languages?: LanguagePrefs; projectId?: string; private?: boolean; me?: { name?: string; role?: string } }) =>
-    req<Session>('/api/sessions', { method: 'POST', body: JSON.stringify(body), timeoutMs: 10000 }),
+    req<Session>('/api/sessions', { method: 'POST', body: JSON.stringify({ ...body, checklistId: nextChecklistId || undefined }), timeoutMs: 10000 })
+      .then((s) => { nextChecklistId = null; return s; }),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/sessions/${id}`, { method: 'DELETE' }),
 
   uploadChunk: async (id: string, chunk: { uri: string; index: number; offsetMs: number; durationMs: number }) => {
@@ -136,7 +142,47 @@ export const api = {
   tts: (text: string) => req<{ url: string }>('/api/tts', { method: 'POST', body: JSON.stringify({ text }), timeoutMs: 45000 }),
   sendToCrm: (id: string, customer: string) =>
     req<{ ok: boolean; delivered: boolean; crm: Session['crm'] }>(`/api/sessions/${id}/crm`, { method: 'POST', body: JSON.stringify({ customer }) }),
+
+  // Vinxa agent in Slack
+  slackAgent: () => req<{ enabled: boolean; links: { slack: string; at: string }[] }>('/api/slack/agent'),
+  slackAgentCode: () => req<{ code: string; expiresAt: string }>('/api/slack/agent/code', { method: 'POST' }),
+  slackAgentUnlink: () => req<{ ok: boolean }>('/api/slack/agent', { method: 'DELETE' }),
+
+  // compliance checklists
+  checklists: () => req<{ checklists: Checklist[]; templates: ChecklistTemplate[] }>('/api/checklists'),
+  saveChecklist: (c: { id?: string; name: string; icon?: string; items: Partial<ChecklistItem>[] }) =>
+    c.id ? req<Checklist>(`/api/checklists/${c.id}`, { method: 'PUT', body: JSON.stringify(c) }) : req<Checklist>('/api/checklists', { method: 'POST', body: JSON.stringify(c) }),
+  deleteChecklist: (id: string) => req<{ ok: boolean }>(`/api/checklists/${id}`, { method: 'DELETE' }),
+  runCompliance: (sessionId: string, checklistId: string) =>
+    req<Session>(`/api/sessions/${sessionId}/compliance`, { method: 'POST', body: JSON.stringify({ checklistId }) }),
+
+  // team: Slack / Discord / any webhook
+  integrations: () => req<Integrations>('/api/integrations'),
+  saveIntegrations: (body: Partial<{ slack: HookInput | null; discord: HookInput | null; custom: HookInput | null; people: Person[]; reminders: { enabled: boolean; hour: number } }>) =>
+    req<Integrations>('/api/integrations', { method: 'PUT', body: JSON.stringify(body) }),
+  testIntegration: (target: TeamTarget) => req<SendResult>('/api/integrations/test', { method: 'POST', body: JSON.stringify({ target }), timeoutMs: 30000 }),
+  teamUpdate: (id: string) => req<TeamUpdate>(`/api/sessions/${id}/team-update`),
+  draftTeamUpdate: (id: string, draft = '', instruction = '') =>
+    req<{ text: string; ai: boolean }>(`/api/sessions/${id}/team-update`, { method: 'POST', body: JSON.stringify({ draft, instruction }), timeoutMs: 90000 }),
+  pushToTeam: (id: string, body: { text: string; targets: TeamTarget[]; actionIds: string[]; notifyAssignees: boolean }) =>
+    req<SendResult>(`/api/sessions/${id}/push`, { method: 'POST', body: JSON.stringify(body), timeoutMs: 40000 }),
+  remindTasks: (body: { targets?: TeamTarget[]; sessionId?: string; owner?: string } = {}) =>
+    req<SendResult & { count?: number; nothing?: boolean }>('/api/actions/remind', { method: 'POST', body: JSON.stringify(body), timeoutMs: 40000 }),
 };
+
+export type TeamTarget = 'slack' | 'discord' | 'custom';
+export const TEAM_TARGETS: { key: TeamTarget; label: string; icon: string; color: string }[] = [
+  { key: 'slack', label: 'Slack', icon: 'logo-slack', color: '#E01E5A' },
+  { key: 'discord', label: 'Discord', icon: 'logo-discord', color: '#5865F2' },
+  { key: 'custom', label: 'Webhook', icon: 'git-network-outline', color: '#00BA7C' },
+];
+export type HookInput = { url?: string; name?: string };
+export type Person = { name: string; slack?: string; discord?: string; email?: string };
+export type Hook = { connected: boolean; name: string; hint: string | null };
+export type Integrations = { slack: Hook; discord: Hook; custom: Hook; people: Person[]; reminders: { enabled: boolean; hour: number; lastSent: string | null } };
+export type Push = { at: string; via: 'app' | 'mcp'; sent: TeamTarget[]; mentioned?: string[] };
+export type TeamUpdate = { text: string; ai: boolean; actions: ActionItem[]; connected: TeamTarget[]; people: Person[]; pushes: Push[] };
+export type SendResult = { sent: TeamTarget[]; failed: { target: TeamTarget; error: string }[]; mentioned: string[]; pushes?: Push[] };
 
 export type NewsItem = { headline: string; summary: string; whyItMatters: string; url: string; source: string; date: string };
 export type MeetingNews = { status: 'loading' | 'waiting' | 'ready' | 'error'; items: NewsItem[]; fetchedAt?: string; error?: string };
@@ -152,3 +198,7 @@ export type ProjectRollup = {
 };
 export type Project = { id: string; name: string; description: string; createdAt: string; updatedAt: string; shareUrl: string; meetings: ProjectMeeting[]; summary: ProjectRollup | null };
 export type ProjectSummary = { id: string; name: string; description: string; createdAt: string; updatedAt: string; meetingCount: number; openActions: number; lastMeetingAt: string | null; status: ProjectRollup['status'] | null; shareUrl: string };
+
+export type ChecklistItem = { id: string; text: string; hint?: string; kind: 'must' | 'must_not' };
+export type Checklist = { id: string; name: string; icon?: string; items: ChecklistItem[]; createdAt: string };
+export type ChecklistTemplate = { key: string; name: string; icon: string; items: Omit<ChecklistItem, 'id'>[] };
