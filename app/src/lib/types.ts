@@ -56,6 +56,18 @@ export type Session = {
   draft?: boolean;
   checklistId?: string | null;
   compliance?: Compliance | null;
+  privacy?: Privacy | null;
+};
+
+export type PrivacyFinding = {
+  type: string; severity: 'critical' | 'high' | 'medium' | 'low'; masked: string; requested?: boolean; byAI?: boolean;
+  lineId: string; start: number; speaker: string; line: string;
+  owner: 'customer' | 'employee' | 'third_party' | 'unknown'; initiatedBy: 'asked_by_employee' | 'volunteered' | 'unclear';
+  verdict: 'violation' | 'risky' | 'ok'; note: string;
+};
+export type Privacy = {
+  status: 'checking' | 'ready' | 'error'; error?: string; result?: 'clean' | 'risky' | 'violation';
+  summary?: string; findings?: PrivacyFinding[]; counts?: Partial<Record<PrivacyFinding['verdict'], number>>; masking?: boolean; checkedAt?: string;
 };
 
 export type ComplianceStatus = 'covered' | 'partial' | 'missed' | 'clear' | 'violated';
@@ -83,6 +95,7 @@ export type SessionSummary = {
   hasDraft?: boolean;
   projectId?: string | null;
   compliance?: { score?: number; verdict?: Compliance['verdict']; status: Compliance['status']; name: string } | null;
+  privacy?: { status: Privacy['status']; violations?: number; risky?: number; total?: number } | null;
 };
 
 export type GlobalAction = ActionItem & { sessionId: string; sessionTitle: string; createdAt: string };
