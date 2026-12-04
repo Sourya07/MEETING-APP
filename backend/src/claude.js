@@ -427,3 +427,82 @@ export function demoSegments(chunkIndex, offsetSec) {
   const line = DEMO_LINES[chunkIndex % DEMO_LINES.length];
   return [{ speaker: line[0], start: offsetSec + 0.3, end: offsetSec + 4.5, text: line[1] }];
 }
+
+/**
+ * A short team update with only what matters, for Slack/Discord/webhooks. Tasks are listed separately (with @mentions),
+ * so the update leaves them out. With `instruction`, revise `draft` the way the person asked ("shorter", "add pricing").
+ */
+export async function draftTeamUpdate({ session, draft = '', instruction = '' }) {
+  const n = session.notes || {};
+  const transcript = transcriptToText(session.transcript?.length ? session.transcript : session.liveTranscript || [], session.speakers || []);
+  const notes = JSON.stringify({ title: n.title, tldr: n.tldr, highlights: n.highlights, keyPoints: n.keyPoints, decisions: n.decisions, openQuestions: n.openQuestions });
+  const ask = draft && instruction
+    ? `Here is the current update:\n<draft>\n${draft.slice(0, 6000)}\n</draft>\nRevise it: ${instruction.slice(0, 500)}`
+    : `Write the team update.${instruction ? ` Also: ${instruction.slice(0, 500)}` : ''}`;
+  const msg = await anthropic().messages.create({
+    model: model(),
+    max_tokens: 3000,
+    ...(supportsEffort() ? { output_config: { effort: 'low' } } : {}),
+    system: `You write short team updates from a meeting, to post in a Slack or Discord channel. Write in ${writeIn(session.languages)}.
+Only what the team must know: the outcome, the important points, decisions, and blockers. Skip small talk and minor details.
+Format for Slack: one opening sentence, then sections like "*Key points*" with "• " bullets. Plain text otherwise: no "#" headings, no tables, no emojis unless they add meaning. Keep it under 130 words.
+Do NOT list action items or owners: they are posted underneath as a separate list that @mentions each person.
+Use only facts from the notes and transcript. Reply with the update text only, nothing before or after it.
+Meeting: "${n.title || session.title}" recorded ${session.createdAt}.
+Notes: ${notes}
+<transcript>
+${transcript.slice(0, 80_000)}
+</transcript>`,
+    messages: [{ role: 'user', content: ask }],
+  });
+  return msg.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
+}
+
+/**
+ * Compliance check: for each checklist item, was it said (with the transcript lines as proof)?
+ * items: [{ id, text, hint, kind: 'must' | 'must_not' }]. Returns { summary, items: [{ id, status, lineIds, note }] }.
+ * The server swaps lineIds for the exact transcript lines, so the proof is never the model's paraphrase.
+ */
+const COMPLIANCE_FORMAT = {
+  type: 'json_schema',
+  schema: strict({
+    type: 'object',
+    properties: {
+      summary: { type: 'string', description: 'One or two sentences: overall, was the meeting compliant, and what is the biggest gap.' },
+      items: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            id: str,
+            status: { type: 'string', enum: ['covered', 'partial', 'missed', 'clear', 'violated'], description: 'must items: covered / partial / missed. must_not items: clear (not said) / violated (it was said).' },
+            lineIds: { type: 'array', items: str, description: 'Ids of the transcript lines that prove the status (1–3). Empty when missed or clear.' },
+            note: { type: 'string', description: 'Short reason, e.g. "Mentioned the 5-year lock-in but not the surrender charge".' },
+          },
+          required: ['id', 'status', 'lineIds', 'note'],
+        },
+      },
+    },
+    required: ['summary', 'items'],
+  }),
+};
+export async function checkCompliance({ segments, speakers, items, languages, checklistName }) {
+  const name = (id) => (speakers || []).find((x) => x.id === id)?.name || id;
+  const mm = (t) => `${Math.floor((t || 0) / 60)}:${String(Math.floor((t || 0) % 60)).padStart(2, '0')}`;
+  const lines = segments.map((g, i) => `[${g.id || `l${i}`} ${mm(g.start)} ${name(g.speaker)}] ${g.text}`).join('\n');
+  const list = items.map((it) => `- id=${it.id} kind=${it.kind || 'must'}: ${it.text}${it.hint ? ` (counts if: ${it.hint})` : ''}`).join('\n');
+  const msg = await anthropic().messages.create({
+    model: model(),
+    max_tokens: 8000,
+    output_config: { format: COMPLIANCE_FORMAT, ...(supportsEffort() ? { effort: 'medium' } : {}) },
+    system: `You audit a recorded sales or advisory meeting against a compliance checklist ("${checklistName}"), to catch mis-selling.
+For each item decide from the transcript only:
+- kind=must: "covered" if the seller clearly told the customer, "partial" if mentioned but vague or incomplete, "missed" if never said.
+- kind=must_not: "violated" if the seller said it (or clearly implied it), otherwise "clear".
+The transcript can be in Hindi, English or Hinglish and may contain transcription errors: judge the meaning, not exact words.
+Cite proof with the line ids in square brackets. Never cite a line that doesn't support the status. Be strict: a passing mention that the customer could miss is "partial".
+Write summary and notes in ${writeIn(languages)}.`,
+    messages: [{ role: 'user', content: `Checklist:\n${list}\n\n<transcript>\n${lines.slice(0, 150_000)}\n</transcript>` }],
+  });
+  return JSON.parse(msg.content.find((b) => b.type === 'text').text);
+}

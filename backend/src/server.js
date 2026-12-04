@@ -10,7 +10,7 @@ import { customAlphabet } from 'nanoid';
 import * as store from './store.js';
 import { synthesize, elevenEnabled } from './elevenlabs.js';
 import { transcribe, sttEnabled, sttLabel, provider as sttProvider } from './stt.js';
-import { generateNotes, assignSpeakers, translateSegments, findMeetingNews, generateProjectSummary, askMeeting, claudeEnabled, demoNotes, demoSegments, model as claudeModel } from './claude.js';
+import { generateNotes, assignSpeakers, translateSegments, findMeetingNews, generateProjectSummary, askMeeting, draftTeamUpdate, checkCompliance, claudeEnabled, demoNotes, demoSegments, model as claudeModel } from './claude.js';
 import { wordsToSegments, normalizeSpeakers, mergeAdjacent } from './segments.js';
 import { concatChunks, cleanForSpeech } from './audio.js';
 import { renderSharePage, renderProjectPage } from './sharePage.js';
@@ -18,6 +18,10 @@ import { buildMeetingDeck, buildProjectDeck } from './deck.js';
 import { voiceEnabled, relabelLive } from './voice.js';
 import { cleanLanguages, sttHints, LANGS, withNotesLanguage } from './lang.js';
 import { register, login, logout, userFromRequest, AuthError } from './auth.js';
+import { getConfig, saveConfig, publicConfig, send, quickDraft, reminderMessage, startReminderLoop, IntegrationError, TARGETS } from './integrations.js';
+import { mcpHandler } from './mcp.js';
+import { mountSlackBot, slackBotEnabled, newLinkCode, slackLinksFor, unlinkSlack } from './slackbot.js';
+import { TEMPLATES, listChecklists, getChecklist, saveChecklist, deleteChecklist, buildReport } from './compliance.js';
 
 const nanoid = customAlphabet('abcdefghijkmnpqrstuvwxyz23456789', 10);
 const app = express();
@@ -25,7 +29,10 @@ const PORT = Number(process.env.PORT || 4000);
 const DEMO = process.env.DEMO_MODE === '1';
 
 app.use(cors());
-app.use(express.json({ limit: '2mb' }));
+// keep the raw body: Slack requests are verified by signing it
+const keepRaw = (req, _res, buf) => { req.rawBody = buf; };
+app.use(express.json({ limit: '2mb', verify: keepRaw }));
+app.use('/slack', express.urlencoded({ extended: false, verify: keepRaw }));
 app.use((req, _res, next) => {
   if (req.path.startsWith('/api')) console.log(`${new Date().toISOString().slice(11, 19)} ${req.method} ${req.path}`);
   next();
@@ -95,6 +102,7 @@ app.get('/api/sessions', wrap(async (req, res) => {
     status: s.status, tldr: s.notes?.tldr || '', topics: s.notes?.topics || [], speakerCount: s.speakers?.length || 0,
     openActions: (s.notes?.actionItems || []).filter((a) => !a.done).length, shareUrl: shareUrl(req, s.id),
     projectId: s.projectId || null,
+    compliance: s.compliance ? { score: s.compliance.score, verdict: s.compliance.verdict, status: s.compliance.status, name: s.compliance.name } : null,
   })));
 }));
 
@@ -107,7 +115,8 @@ app.get('/api/actions', wrap(async (req, res) => {
 }));
 
 app.post('/api/sessions', wrap(async (req, res) => {
-  const { title, template = 'general', context = '', languages, projectId, private: isPrivate, me } = req.body || {};
+  const { title, template = 'general', context = '', languages, projectId, private: isPrivate, me, checklistId } = req.body || {};
+  const checklist = checklistId ? await getChecklist(req.user.id, String(checklistId)) : null;
   const found = projectId ? await store.getProject(projectId) : null;
   const project = owns(req, found) ? found : null;
   const now = new Date();
@@ -118,6 +127,7 @@ app.post('/api/sessions', wrap(async (req, res) => {
     template, context: [project ? `Project: ${project.name}${project.description ? ` – ${project.description}` : ''}` : '', context].filter(Boolean).join('\n'),
     projectId: project?.id || null, languages: cleanLanguages(languages), private: Boolean(isPrivate), status: 'recording', createdAt: now.toISOString(), durationMs: 0,
     me: me && (me.name || me.role) ? { name: String(me.name || '').trim().slice(0, 80), role: String(me.role || '').trim().slice(0, 120) } : null,
+    checklistId: checklist?.id || null,
     liveTranscript: [], transcript: [], speakers: [], notes: null, chunks: [],
   });
   res.status(201).json(publicSession(req, session));
@@ -387,7 +397,9 @@ app.post('/api/sessions/:id/finalize', wrap(async (req, res) => {
   });
   if (!done) return res.status(404).json({ error: 'Session was deleted while processing' });
   console.log(`  notes ready for ${s.id} in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
-  res.json(publicSession(req, done));
+  // compliance runs after the notes are back, so it never slows them down
+  const compliance = done.checklistId ? await startCompliance(req.user.id, done.id, done.checklistId) : null;
+  res.json(publicSession(req, compliance || done));
 }));
 
 // ---------------------------------------------------------------- notes language
@@ -565,6 +577,132 @@ app.post('/api/sessions/:id/crm', wrap(async (req, res) => {
   res.json({ ok: true, delivered: status === 'delivered', crm: done.crm });
 }));
 
+// ---------------------------------------------------------------- compliance checklists
+const sendErr = (res, e, next) => (e.status ? res.status(e.status).json({ error: e.message }) : next(e));
+app.get('/api/checklists', wrap(async (req, res) => res.json({ checklists: await listChecklists(req.user.id), templates: TEMPLATES })));
+app.post('/api/checklists', async (req, res, next) => { try { res.status(201).json(await saveChecklist(req.user.id, req.body)); } catch (e) { sendErr(res, e, next); } });
+app.put('/api/checklists/:cid', async (req, res, next) => { try { res.json(await saveChecklist(req.user.id, req.body, req.params.cid)); } catch (e) { sendErr(res, e, next); } });
+app.delete('/api/checklists/:cid', wrap(async (req, res) => { await deleteChecklist(req.user.id, req.params.cid); res.json({ ok: true }); }));
+
+const complianceJobs = new Map();
+/** Mark the meeting "checking" and score it in the background. Returns the session with status 'checking'. */
+async function startCompliance(userId, sessionId, checklistId) {
+  const checklist = await getChecklist(userId, checklistId);
+  if (!checklist) return null;
+  if (complianceJobs.has(sessionId)) return store.getSession(sessionId);
+  const marked = await store.updateSession(sessionId, (x) => { x.checklistId = checklist.id; x.compliance = { checklistId: checklist.id, name: checklist.name, status: 'checking' }; });
+  const job = (async () => {
+    const t0 = Date.now();
+    try {
+      const s = await store.getSession(sessionId);
+      const segs = s.transcript?.length ? s.transcript : s.liveTranscript || [];
+      if (!segs.length) throw new Error('This meeting has no transcript to check');
+      if (!claudeEnabled()) throw new Error('Claude is off on the server');
+      const verdict = await checkCompliance({ segments: segs, speakers: s.speakers, items: checklist.items, languages: s.languages, checklistName: checklist.name });
+      const report = buildReport(checklist, verdict, s);
+      await store.updateSession(sessionId, (x) => { x.compliance = report; });
+      console.log(`  compliance for ${sessionId}: ${report.score}% (${report.verdict}) in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    } catch (e) {
+      console.warn('compliance check failed:', e.message);
+      await store.updateSession(sessionId, (x) => { x.compliance = { checklistId: checklist.id, name: checklist.name, status: 'error', error: e.message }; });
+    } finally { complianceJobs.delete(sessionId); }
+  })();
+  complianceJobs.set(sessionId, job);
+  return marked;
+}
+// check (or re-check) a finished meeting against a checklist
+app.post('/api/sessions/:id/compliance', wrap(async (req, res) => {
+  const s = await loadOr404(req, res);
+  if (!s) return;
+  const cid = String(req.body?.checklistId || s.checklistId || '');
+  if (!cid) return res.status(400).json({ error: 'Pick a checklist' });
+  const out = await startCompliance(req.user.id, s.id, cid);
+  if (!out) return res.status(404).json({ error: 'Checklist not found' });
+  res.json(publicSession(req, out));
+}));
+
+// ---------------------------------------------------------------- team: Slack / Discord / webhooks
+const teamErr = (res, e, next) => (e instanceof IntegrationError ? res.status(e.status).json({ error: e.message }) : next(e));
+app.get('/api/integrations', wrap(async (req, res) => res.json(publicConfig(await getConfig(req.user.id)))));
+app.put('/api/integrations', async (req, res, next) => {
+  try { res.json(publicConfig(await saveConfig(req.user.id, req.body || {}))); } catch (e) { teamErr(res, e, next); }
+});
+app.post('/api/integrations/test', async (req, res, next) => {
+  try {
+    const target = String(req.body?.target || '');
+    if (!TARGETS[target]) return res.status(400).json({ error: 'Unknown app' });
+    const r = await send(await getConfig(req.user.id), [target], {
+      kind: 'test', title: '👋 Vinxa is connected', body: `Meeting updates and task reminders from *${req.user.name}* will show up here.`, assignments: [],
+    });
+    if (!r.sent.length) return res.status(502).json({ error: r.failed[0]?.error || 'Could not send' });
+    res.json(r);
+  } catch (e) { teamErr(res, e, next); }
+});
+
+// the editable "important only" update for one meeting: a quick draft, plus the open tasks whose owners get @mentioned
+app.get('/api/sessions/:id/team-update', wrap(async (req, res) => {
+  const s = await loadOr404(req, res);
+  if (!s) return;
+  const cfg = await getConfig(req.user.id);
+  res.json({
+    text: quickDraft(s), ai: claudeEnabled(),
+    actions: (s.notes?.actionItems || []).filter((a) => !a.done),
+    connected: Object.keys(TARGETS).filter((t) => cfg[t]?.url),
+    people: cfg.people || [],
+    pushes: s.pushes || [],
+  });
+}));
+// AI: write the update, or revise the current draft the way the person asked ("shorter", "add the pricing point")
+app.post('/api/sessions/:id/team-update', wrap(async (req, res) => {
+  const s = await loadOr404(req, res);
+  if (!s) return;
+  if (!claudeEnabled()) return res.json({ text: quickDraft(s), ai: false });
+  const text = await draftTeamUpdate({ session: s, draft: String(req.body?.draft || ''), instruction: String(req.body?.instruction || '') });
+  res.json({ text, ai: true });
+}));
+app.post('/api/sessions/:id/push', async (req, res, next) => {
+  try {
+    const s = await loadOr404(req, res);
+    if (!s) return;
+    const { text = '', targets, actionIds = [], notifyAssignees = true } = req.body || {};
+    const body = String(text).trim().slice(0, 6000);
+    const items = notifyAssignees ? (s.notes?.actionItems || []).filter((a) => actionIds.includes(a.id)) : [];
+    if (!body && !items.length) return res.status(400).json({ error: 'Write something to send' });
+    const r = await send(await getConfig(req.user.id), Array.isArray(targets) ? targets : null, {
+      kind: 'meeting_update', title: s.notes?.title || s.title, meetingId: s.id, link: shareUrl(req, s.id), body,
+      assignments: items.map(({ owner, task, due, priority }) => ({ owner, task, due, priority })),
+    });
+    if (!r.sent.length) return res.status(502).json({ error: r.failed.map((f) => `${TARGETS[f.target].label}: ${f.error}`).join('\n') });
+    const done = await store.updateSession(s.id, (x) => { (x.pushes ||= []).push({ at: new Date().toISOString(), via: 'app', sent: r.sent, mentioned: r.mentioned }); });
+    res.json({ ...r, pushes: done.pushes });
+  } catch (e) { teamErr(res, e, next); }
+});
+// nudge people about unfinished tasks (all meetings, one meeting, or one person)
+app.post('/api/actions/remind', async (req, res, next) => {
+  try {
+    const { targets, sessionId, owner } = req.body || {};
+    const list = (await store.listSessions()).filter((x) => owns(req, x) && (!sessionId || x.id === sessionId));
+    const msg = reminderMessage(list, (id) => shareUrl(req, id), owner);
+    if (!msg) return res.json({ sent: [], failed: [], mentioned: [], nothing: true });
+    const r = await send(await getConfig(req.user.id), Array.isArray(targets) ? targets : null, msg);
+    if (!r.sent.length) return res.status(502).json({ error: r.failed.map((f) => `${TARGETS[f.target].label}: ${f.error}`).join('\n') });
+    res.json({ ...r, count: msg.assignments.length });
+  } catch (e) { teamErr(res, e, next); }
+});
+
+// ---------------------------------------------------------------- Vinxa agent in Slack
+mountSlackBot(app, { linkFor: shareUrl });
+app.get('/api/slack/agent', wrap(async (req, res) => res.json({ enabled: slackBotEnabled(), links: await slackLinksFor(req.user.id) })));
+app.post('/api/slack/agent/code', wrap(async (req, res) => {
+  if (!slackBotEnabled()) return res.status(503).json({ error: 'The Slack bot is not set up on this server yet (SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET). See SLACK_BOT.md.' });
+  res.json(await newLinkCode(req.user.id));
+}));
+app.delete('/api/slack/agent', wrap(async (req, res) => { await unlinkSlack(req.user.id); res.json({ ok: true }); }));
+
+// ---------------------------------------------------------------- MCP: agents read meetings and post to the team
+app.post('/mcp', mcpHandler({ userFromRequest, linkFor: shareUrl }));
+app.all('/mcp', (_req, res) => res.status(405).set('Allow', 'POST').json({ jsonrpc: '2.0', error: { code: -32000, message: 'Use POST' }, id: null }));
+
 // ---------------------------------------------------------------- public share page
 app.get('/s/:id', wrap(async (req, res) => {
   const s = await store.getSession(req.params.id);
@@ -683,4 +821,12 @@ await store.init();
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`\n  Vinxa API  →  http://localhost:${PORT}`);
   console.log(`  Claude: ${claudeEnabled() ? 'on' : 'off'} · Speech-to-text: ${sttEnabled() ? sttLabel() : 'off'} · ElevenLabs voice: ${elevenEnabled() ? 'on' : 'off'}${DEMO ? ' · DEMO MODE' : ''}\n`);
+  console.log(`  MCP tools  →  POST http://localhost:${PORT}/mcp (Bearer token)`);
+  console.log(`  Slack agent → ${slackBotEnabled() ? '/slack/events + /slack/commands' : 'off (set SLACK_BOT_TOKEN + SLACK_SIGNING_SECRET)'}\n`);
+});
+// daily pending-task nudges to Slack / Discord / webhooks
+const BASE = (process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
+startReminderLoop({
+  sessionsFor: async (userId) => (await store.listSessions()).filter((x) => x.ownerId === userId),
+  linkFor: (id) => `${BASE}/s/${id}`,
 });
