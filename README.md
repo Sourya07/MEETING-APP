@@ -13,6 +13,16 @@ Two ways to transcribe, switchable in **Me → Private mode**:
 * **Cloud (default):** 5 s audio chunks go to the backend → ffmpeg clean-up → ElevenLabs Scribe v2 (falls back to whisper.cpp on the server) → voiceprints (sherpa-onnx) for speaker labels.
 * **Private mode:** the phone transcribes itself with **whisper.rn** (whisper.cpp on the device). Raw mic audio goes from expo-audio's `AudioStream` straight into whisper in memory and is never saved or uploaded. Only the text lines are sent, Claude works out the speakers from the conversation, then writes the notes. The server refuses audio for private sessions.
 
+## Download the Android app
+
+**[⬇ Download Vinxa for Android (APK)](https://github.com/Sourya07/MEETING-APP/releases/latest/download/vinxa-android.apk)** · [all releases](https://github.com/Sourya07/MEETING-APP/releases)
+
+1. Open the link on an Android phone and download the APK (about 110 MB).
+2. Tap it and allow **Install unknown apps** for your browser when Android asks.
+3. Open Vinxa → **Me → Server** and enter the address of a running Vinxa backend, e.g. `http://192.168.1.20:4000` on the same Wi-Fi (see *Run it* below).
+
+What's in it: live transcript with speakers, notes in English, Hindi, Hinglish, German and Spanish, private on-device mode, compliance checklists with proof lines, personal-data masking (Aadhaar, card, OTP…), the **Vinxa assistant** (ask about any meeting by date, person or topic, by text or voice), spoken recaps, and announcements to Slack, Discord, Teams and email with tracking. Meeting data on the server is encrypted at rest (AES-256-GCM).
+
 ## How it works
 
 ```
