@@ -17,6 +17,8 @@ export function defaultApiBase() {
   return host ? `http://${host}:4000` : 'http://localhost:4000';
 }
 
+export type AssistantMeeting = { id: string; title: string; when: string };
+
 export async function getApiBase() {
   if (cachedBase) return cachedBase;
   cachedBase = ((await AsyncStorage.getItem(KEY)) || defaultApiBase()).replace(/\/$/, '');
@@ -28,6 +30,13 @@ export async function setApiBase(url: string) {
   cachedBase = clean || defaultApiBase();
   if (clean) await AsyncStorage.setItem(KEY, clean);
   else await AsyncStorage.removeItem(KEY);
+}
+
+/** Audio links point at the same server the app talks to, whatever address the server thinks it has. */
+async function onOurServer(url: string, path?: string) {
+  const base = (await getApiBase()).replace(/\/$/, '');
+  const p = path || url.replace(/^https?:\/\/[^/]+/, '');
+  return `${base}${p}`;
 }
 
 async function req<T>(path: string, init: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
@@ -138,8 +147,14 @@ export const api = {
       timeoutMs: 45000,
     }),
 
-  recapAudio: (id: string) => req<{ url: string; text: string }>(`/api/sessions/${id}/recap-audio`, { method: 'POST', timeoutMs: 45000 }),
-  tts: (text: string) => req<{ url: string }>('/api/tts', { method: 'POST', body: JSON.stringify({ text }), timeoutMs: 45000 }),
+  recapAudio: async (id: string) => {
+    const r = await req<{ url: string; path?: string; text: string }>(`/api/sessions/${id}/recap-audio`, { method: 'POST', timeoutMs: 90000 });
+    return { ...r, url: await onOurServer(r.url, r.path) };
+  },
+  tts: async (text: string) => {
+    const r = await req<{ url: string; path?: string }>('/api/tts', { method: 'POST', body: JSON.stringify({ text }), timeoutMs: 90000 });
+    return { url: await onOurServer(r.url, r.path) };
+  },
   sendToCrm: (id: string, customer: string) =>
     req<{ ok: boolean; delivered: boolean; crm: Session['crm'] }>(`/api/sessions/${id}/crm`, { method: 'POST', body: JSON.stringify({ customer }) }),
 
@@ -155,10 +170,14 @@ export const api = {
   deleteChecklist: (id: string) => req<{ ok: boolean }>(`/api/checklists/${id}`, { method: 'DELETE' }),
   runCompliance: (sessionId: string, checklistId: string) =>
     req<Session>(`/api/sessions/${sessionId}/compliance`, { method: 'POST', body: JSON.stringify({ checklistId }) }),
+  // Vinxa assistant: chat over all meetings
+  assistant: (message: string, history: { role: 'user' | 'assistant'; content: string }[]) =>
+    req<{ reply: string; meetings: AssistantMeeting[] }>('/api/assistant', { method: 'POST', body: JSON.stringify({ message, history }), timeoutMs: 120000 }),
+  runPrivacy: (sessionId: string) => req<Session>(`/api/sessions/${sessionId}/privacy`, { method: 'POST' }),
 
   // team: Slack / Discord / any webhook
   integrations: () => req<Integrations>('/api/integrations'),
-  saveIntegrations: (body: Partial<{ slack: HookInput | null; discord: HookInput | null; custom: HookInput | null; people: Person[]; reminders: { enabled: boolean; hour: number } }>) =>
+  saveIntegrations: (body: Partial<{ slack: HookInput | null; discord: HookInput | null; custom: HookInput | null; teams: HookInput | null; email: HookInput | null; people: Person[]; reminders: { enabled: boolean; hour: number }; digest: Partial<Integrations['digest']> }>) =>
     req<Integrations>('/api/integrations', { method: 'PUT', body: JSON.stringify(body) }),
   testIntegration: (target: TeamTarget) => req<SendResult>('/api/integrations/test', { method: 'POST', body: JSON.stringify({ target }), timeoutMs: 30000 }),
   teamUpdate: (id: string) => req<TeamUpdate>(`/api/sessions/${id}/team-update`),
@@ -166,21 +185,56 @@ export const api = {
     req<{ text: string; ai: boolean }>(`/api/sessions/${id}/team-update`, { method: 'POST', body: JSON.stringify({ draft, instruction }), timeoutMs: 90000 }),
   pushToTeam: (id: string, body: { text: string; targets: TeamTarget[]; actionIds: string[]; notifyAssignees: boolean }) =>
     req<SendResult>(`/api/sessions/${id}/push`, { method: 'POST', body: JSON.stringify(body), timeoutMs: 40000 }),
+  // announcements: send a brief, then track acknowledgements, opens, tasks and questions
+  announcements: () => req<AnnouncementSummary[]>('/api/announcements'),
+  announcement: (id: string) => req<AnnouncementDetail>(`/api/announcements/${id}`),
+  createAnnouncement: (body: NewAnnouncement) => req<AnnouncementDetail>('/api/announcements', { method: 'POST', body: JSON.stringify(body), timeoutMs: 120000 }),
+  nudgeAnnouncement: (id: string) => req<AnnouncementDetail>(`/api/announcements/${id}/nudge`, { method: 'POST', timeoutMs: 60000 }),
+  cancelAnnouncement: (id: string) => req<AnnouncementDetail>(`/api/announcements/${id}/cancel`, { method: 'POST' }),
+  deleteAnnouncement: (id: string) => req<{ ok: boolean }>(`/api/announcements/${id}`, { method: 'DELETE' }),
+  slackChannels: () => req<{ enabled: boolean; channels: SlackChannel[]; error?: string }>('/api/slack/channels', { timeoutMs: 30000 }),
+  sendDigest: () => req<{ sent: string[]; nothing?: boolean }>('/api/digest/send', { method: 'POST', timeoutMs: 120000 }),
   remindTasks: (body: { targets?: TeamTarget[]; sessionId?: string; owner?: string } = {}) =>
     req<SendResult & { count?: number; nothing?: boolean }>('/api/actions/remind', { method: 'POST', body: JSON.stringify(body), timeoutMs: 40000 }),
 };
 
-export type TeamTarget = 'slack' | 'discord' | 'custom';
+export type TeamTarget = 'slack' | 'discord' | 'teams' | 'email' | 'custom';
 export const TEAM_TARGETS: { key: TeamTarget; label: string; icon: string; color: string }[] = [
   { key: 'slack', label: 'Slack', icon: 'logo-slack', color: '#E01E5A' },
   { key: 'discord', label: 'Discord', icon: 'logo-discord', color: '#5865F2' },
+  { key: 'teams', label: 'Teams', icon: 'logo-microsoft', color: '#7B83EB' },
+  { key: 'email', label: 'Email', icon: 'mail', color: '#FFAD1F' },
   { key: 'custom', label: 'Webhook', icon: 'git-network-outline', color: '#00BA7C' },
 ];
+export type SlackChannel = { id: string; name: string; private: boolean; member: boolean; members: number };
+export type Destination = { type: 'slackbot' | TeamTarget; channel?: string; channelName?: string; lang?: string | null };
+export type NewAnnouncement = {
+  sessionId?: string; title?: string; text: string; actionIds: string[]; destinations: Destination[];
+  ackRequired: boolean; nudgeAfterHours: number; scheduleAt?: string | null; approver?: { name: string; slack: string } | null;
+};
+export type AnnouncementStatus = 'pending_approval' | 'scheduled' | 'sending' | 'sent' | 'failed' | 'rejected' | 'cancelled';
+export type AnnouncementSummary = {
+  id: string; title: string; sessionId: string | null; status: AnnouncementStatus; createdAt: string; sentAt: string | null; scheduleAt: string | null;
+  channels: string[]; ackRequired: boolean; acked: number; audience: number; opens: number; tasksDone: number; tasks: number; questions: number;
+  approval: { name: string; decision: 'pending' | 'approved' | 'rejected' } | null;
+};
+export type AnnouncementDetail = AnnouncementSummary & {
+  text: string; nudgeAfterHours: number; lastOpenAt: string | null;
+  deliveries: { type: string; channel?: string; channelName?: string; lang?: string | null; ok: boolean; error?: string; permalink?: string }[];
+  acknowledged: { id: string; name: string; at: string }[]; pending: { id: string; name: string }[];
+  taskList: { actionId: string; owner: string; task: string; due?: string; priority: string; done: boolean }[];
+  questionsList: { user: string; name: string; text: string; answer: string; at: string }[];
+  nudges: { at: string; count: number; auto: boolean }[];
+};
 export type HookInput = { url?: string; name?: string };
 export type Person = { name: string; slack?: string; discord?: string; email?: string };
 export type Hook = { connected: boolean; name: string; hint: string | null };
-export type Integrations = { slack: Hook; discord: Hook; custom: Hook; people: Person[]; reminders: { enabled: boolean; hour: number; lastSent: string | null } };
-export type Push = { at: string; via: 'app' | 'mcp'; sent: TeamTarget[]; mentioned?: string[] };
+export type Integrations = {
+  slack: Hook; discord: Hook; custom: Hook; teams: Hook; email: Hook & { available: boolean }; people: Person[];
+  reminders: { enabled: boolean; hour: number; lastSent: string | null };
+  digest: { enabled: boolean; day: number; hour: number; slackChannel: string; lastSent: string | null };
+};
+export type Push = { at: string; via: 'app' | 'mcp' | 'announcement'; sent: TeamTarget[]; mentioned?: string[] };
 export type TeamUpdate = { text: string; ai: boolean; actions: ActionItem[]; connected: TeamTarget[]; people: Person[]; pushes: Push[] };
 export type SendResult = { sent: TeamTarget[]; failed: { target: TeamTarget; error: string }[]; mentioned: string[]; pushes?: Push[] };
 

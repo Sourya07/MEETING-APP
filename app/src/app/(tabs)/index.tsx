@@ -71,6 +71,13 @@ export default function Home() {
           </View>
         </View>
 
+        {/* ---------- Vinxa assistant: chat over every meeting */}
+        <Pressable onPress={() => { tap(); router.push('/assistant'); }} style={{ flexDirection: 'row', alignItems: 'center', gap: 12, marginHorizontal: 20, marginTop: 16, backgroundColor: colors.surface, borderRadius: 999, borderWidth: 1, borderColor: colors.accent + '55', paddingVertical: 12, paddingHorizontal: 16 }}>
+          <Ionicons name="sparkles" size={18} color={colors.accentBright} />
+          <T v="title" style={{ flex: 1, fontSize: 15, color: colors.textDim }} numberOfLines={1}>Ask Vinxa about any meeting…</T>
+          <Ionicons name="mic" size={18} color={colors.textMute} />
+        </Pressable>
+
         {/* ---------- quick start row */}
         <Appear i={0}>
         <T v="h3" style={{ fontSize: 20, paddingHorizontal: 20, marginTop: 26, marginBottom: 14 }}>Quick start</T>

@@ -27,11 +27,18 @@ export function useVoice() {
       try {
         setLoadingKey(key);
         const url = await getUrl();
-        await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true }).catch(() => {});
+        // after recording Android can stay in "call" mode and play through the earpiece (barely audible):
+        // force the loudspeaker and normal media mode every time
+        await setAudioModeAsync({ allowsRecording: false, playsInSilentMode: true, shouldRouteThroughEarpiece: false, interruptionMode: 'doNotMix', shouldPlayInBackground: false }).catch(() => {});
         player.replace({ uri: url });
+        player.volume = 1;
         player.seekTo(0);
         player.play();
         setActiveKey(key);
+        // if nothing starts within 8 s, say so instead of failing silently
+        setTimeout(() => {
+          if (!player.playing && player.currentTime === 0) Alert.alert('Voice unavailable', 'The audio did not start. Check that the phone is not on silent and that the server is reachable.');
+        }, 8000);
       } catch (e: any) {
         Alert.alert('Voice unavailable', e?.message || 'Could not generate audio');
       } finally {
